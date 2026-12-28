@@ -276,7 +276,7 @@ check:
 	@for xcconfig in Version Base Development Release; do \
 		test -f "$(CONFIG_DIR)/$$xcconfig.xcconfig" || { echo "error: Configuration/$$xcconfig.xcconfig is missing" >&2; exit 66; }; \
 	done
-	@[[ "$(APP_VERSION)" =~ ^[0-9]+\.[0-9]+\.[0-9]+$$ ]] || { echo "error: MARKETING_VERSION must look like 1.2.3, got '$(APP_VERSION)'" >&2; exit 65; }
+	@[[ "$(APP_VERSION)" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$$ ]] || { echo "error: MARKETING_VERSION must look like 1.2.3 or 1.2.3-xx-001, got '$(APP_VERSION)'" >&2; exit 65; }
 	@[[ "$(BUILD_NUMBER)" =~ ^[0-9]+$$ ]] || { echo "error: the build number must be an integer, got '$(BUILD_NUMBER)'" >&2; exit 65; }
 	@[[ -n "$(IOS_DEPLOYMENT_FLOOR)" ]] || { echo "error: IPHONEOS_DEPLOYMENT_TARGET is missing from Configuration/Base.xcconfig" >&2; exit 65; }
 	@objver="$$(sed -n 's/^[[:space:]]*objectVersion = \([0-9]*\);.*/\1/p' "$(PROJECT)/project.pbxproj")"; \
