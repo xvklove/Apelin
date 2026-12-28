@@ -210,7 +210,7 @@ help:
 	@echo "  deb-roothide  Package for roothide (unprefixed, iphoneos-arm64e)"
 	@echo "  deb-rootless  Package for a rootless bootstrap (/var/jb, iphoneos-arm64)"
 	@echo "  deb-rootful   Package for a rootful bootstrap (/ at the real root, iphoneos-arm)"
-	@echo "  deb-all       All three packages from one build, then every extension package"
+	@echo "  deb-all       The three Apelin packages from one build (roothide, rootless, rootful)"
 	@echo "  fast          Build the app per file and put it on the vphone (make vphone-app INCREMENTAL=1): the local loop"
 	@echo "  deb-extensions  The four development extensions, roothide and rootless"
 	@echo "  deb-agent-tools The agent tool extensions and the assembler's source archive"
@@ -667,13 +667,14 @@ deb-rootless:
 deb-rootful:
 	@$(MAKE) --no-print-directory FLAVOR=rootful deb
 
-# All three layouts share the build; only the packaging step differs. Then every
-# extension package, each with its own id and version, into the same folder.
+# All three layouts share the build; only the packaging step differs. Only
+# Apelin itself: the development extensions and the agent tools are separate
+# packages with their own ids and versions, taken from the original Apelin
+# release rather than rebuilt and republished here.
 deb-all: build
 	@$(MAKE) --no-print-directory _package FLAVOR=roothide BUILD_NUMBER="$(BUILD_NUMBER)"
 	@$(MAKE) --no-print-directory _package FLAVOR=rootless BUILD_NUMBER="$(BUILD_NUMBER)"
 	@$(MAKE) --no-print-directory _package FLAVOR=rootful BUILD_NUMBER="$(BUILD_NUMBER)"
-	@$(MAKE) --no-print-directory deb-extensions deb-agent-tools template-archive
 
 # The four development extensions, roothide and rootless: data only, each
 # template built on the Mac with the iPhoneOS SDK first, and every package

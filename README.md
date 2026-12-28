@@ -73,7 +73,7 @@ Open `Apelin.xcodeproj` in the newest Xcode. To build the packages:
 ```sh
 make harness      # run the tests on the Mac
 make check        # project, packaging, string and accessibility checks
-make deb-all      # build the roothide and rootless packages
+make deb-all      # build the roothide, rootless and rootful packages
 make install DEVICE_HOST=<address> FLAVOR=roothide
 ```
 
