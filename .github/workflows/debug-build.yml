@@ -1,21 +1,25 @@
-# A push to main builds the package and keeps it as this run's artifact; only a
-# manual run publishes it, so no commit can rewrite a release somebody has
-# already installed. The manual run is otherwise the whole path: build the
-# selected bootstrap, package it, and publish the exact .deb from that same job.
+# A push to main or a vX.Y.Z tag builds the packages and keeps them as this
+# run's artifact; a tag push or a manual run also publishes them, so no commit
+# can rewrite a release somebody has already installed. The manual run is the
+# whole path: build the selected bootstrap (or all three), package it, and
+# publish the exact .deb from that same job.
 name: Debug build
 
 on:
   push:
     branches: [main]
+    tags: ["v[0-9]*.[0-9]*.[0-9]*"]
   workflow_dispatch:
     inputs:
       bootstrap:
         description: The bootstrap to package for
         type: choice
         options:
+          - all
           - roothide
           - rootless
-        default: roothide
+          - rootful
+        default: all
 
 permissions:
   contents: write
@@ -23,9 +27,9 @@ permissions:
 
 jobs:
   build-and-publish:
-    name: Build and publish ${{ github.event.inputs.bootstrap || 'roothide' }}
+    name: Build and publish ${{ github.event.inputs.bootstrap || 'all' }}
     runs-on: xcode-27
-    timeout-minutes: 75
+    timeout-minutes: 120
 
     steps:
       - name: Check out repository
@@ -110,11 +114,19 @@ jobs:
 
       - name: Build and package
         shell: bash
+        env:
+          BOOTSTRAP: ${{ github.event.inputs.bootstrap || 'all' }}
         run: |
           set -euo pipefail
-          make deb FLAVOR="${{ github.event.inputs.bootstrap || 'roothide' }}" CONFIGURATION=Release SKIP_HARNESS=1 \
-            DERIVED_DATA="$RUNNER_TEMP/apelin-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            BUILD_NUMBER="$GITHUB_RUN_NUMBER" 2>&1 | tee "$RUNNER_TEMP/build.log"
+          if [ "$BOOTSTRAP" = "all" ]; then
+            make deb-all CONFIGURATION=Release SKIP_HARNESS=1 \
+              DERIVED_DATA="$RUNNER_TEMP/apelin-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+              BUILD_NUMBER="$GITHUB_RUN_NUMBER" 2>&1 | tee "$RUNNER_TEMP/build.log"
+          else
+            make deb FLAVOR="$BOOTSTRAP" CONFIGURATION=Release SKIP_HARNESS=1 \
+              DERIVED_DATA="$RUNNER_TEMP/apelin-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+              BUILD_NUMBER="$GITHUB_RUN_NUMBER" 2>&1 | tee "$RUNNER_TEMP/build.log"
+          fi
 
       - name: Keep the build log
         if: failure()
@@ -140,7 +152,7 @@ jobs:
 
       - name: Read version and prepare release files
         id: release
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
           SHA: ${{ github.sha }}
@@ -177,7 +189,7 @@ jobs:
           echo "::notice::prepared ${#packages[@]} package(s) for v$version"
 
       - name: Create, upload and publish the release
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -252,7 +264,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: apelin-${{ github.event.inputs.bootstrap || 'roothide' }}-${{ github.sha }}
+          name: apelin-${{ github.event.inputs.bootstrap || 'all' }}-${{ github.sha }}
           path: |
             build/Packages/*.deb
             build/Packages/SHA256SUMS
@@ -268,7 +280,7 @@ jobs:
           set -uo pipefail
           body="$RUNNER_TEMP/failure.md"
           {
-            echo "The debug build or release of \`$GITHUB_SHA\` for ${{ github.event.inputs.bootstrap || 'roothide' }} failed."
+            echo "The debug build or release of \`$GITHUB_SHA\` for ${{ github.event.inputs.bootstrap || 'all' }} failed."
             echo
             echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo

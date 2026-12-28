@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build apelin-disassembler and apelin-assembler for iPhoneOS arm64 and
-# package each as a roothide and a rootless .deb, verified.
+# package each as a roothide, rootless and rootful .deb, verified.
 #
 #   Scripts/build-agent-tools.sh [output-directory]
 #
@@ -60,7 +60,7 @@ binaries="$(swift build "${swift_args[@]}" --show-bin-path)"
 mkdir -p "$output_directory"
 rm -f "$output_directory"/wiki.qaq.apelin.agent-tools.*_source.tar.xz
 
-for flavor in roothide rootless; do
+for flavor in roothide rootless rootful; do
     for tool in disassembler assembler; do
         CONFIGURATION="$configuration" CHECKOUTS="$scratch_path/checkouts" \
             "$extension_root/Scripts/package-agent-tool.sh" "$tool" "$binaries/apelin-$tool" "$flavor" "$output_directory"

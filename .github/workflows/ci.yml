@@ -263,8 +263,8 @@ jobs:
           else
             echo "::warning::Documents/Releases/$VERSION.md is missing; the generic notes go out instead"
             cat > "$notes" <<NOTES
-          Apelin $VERSION, for roothide and for rootless (/var/jb) bootstraps,
-          with its development and agent tool extensions.
+          Apelin $VERSION, for roothide, rootless (/var/jb) and rootful (/)
+          bootstraps, with its development and agent tool extensions.
 
           SHA-256 sums are in \`SHA256SUMS\`.
           NOTES

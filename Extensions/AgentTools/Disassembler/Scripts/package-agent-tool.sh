@@ -4,7 +4,7 @@
 # entitlements read back out of the signed binary, no build path in it, the
 # reviewed notices, no placeholder left in anything shipped.
 #
-#   Scripts/package-agent-tool.sh <disassembler|assembler> <executable> <roothide|rootless> <output-directory>
+#   Scripts/package-agent-tool.sh <disassembler|assembler> <executable> <roothide|rootless|rootful> <output-directory>
 #
 # CHECKOUTS, when set, is SwiftPM's checkouts directory: every notice is then
 # compared with the copy in the dependency it came from, and the assembler's
@@ -21,7 +21,7 @@ extension_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 repository_root="$(cd -- "$extension_root/../../.." && pwd -P)"
 
 if [[ "$#" -ne 4 ]]; then
-    echo "usage: $0 <disassembler|assembler> <executable> <roothide|rootless> <output-directory>" >&2
+    echo "usage: $0 <disassembler|assembler> <executable> <roothide|rootless|rootful> <output-directory>" >&2
     exit 64
 fi
 tool="$1"
@@ -39,7 +39,8 @@ esac
 case "$flavor" in
 roothide) architecture=iphoneos-arm64e; install_prefix= ;;
 rootless) architecture=iphoneos-arm64; install_prefix=/var/jb ;;
-*) echo "error: unknown flavor $flavor; use roothide or rootless" >&2; exit 64 ;;
+rootful) architecture=iphoneos-arm; install_prefix= ;;
+*) echo "error: unknown flavor $flavor; use roothide, rootless or rootful" >&2; exit 64 ;;
 esac
 
 packaging="$extension_root/Packaging/$tool"
