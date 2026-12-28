@@ -1,13 +1,12 @@
-import enum ApelinProtocol.AgentProvider
 import Foundation
 import KWWKAI
 
-enum SessionStoreError: Error, Equatable, LocalizedError {
+public enum SessionStoreError: Error, Equatable, LocalizedError {
     case invalidSessionID(String)
     case corrupt(String)
     case io(String)
 
-    var errorDescription: String? {
+    public var errorDescription: String? {
         switch self {
         case let .invalidSessionID(id): "'\(id)' is not a session id"
         case let .corrupt(detail): "session record is damaged: \(detail)"
@@ -16,76 +15,103 @@ enum SessionStoreError: Error, Equatable, LocalizedError {
     }
 }
 
-struct SessionMetadata: Sendable, Hashable, Codable {
-    var id: String
-    var project: ProjectIdentity
-    var provider: ProviderConfiguration
-    var agentProvider: AgentProvider?
-    var modelID: String?
-    var mode: ApprovalMode
-    var created: Date
+/// What a session directory remembers besides its events. No credential is
+/// ever part of it: the provider is named, the key lives in the
+/// `CredentialSource`.
+public struct SessionMetadata: Sendable, Hashable, Codable {
+    public var id: String
+    public var project: ProjectIdentity
+    public var provider: ProviderConfiguration
+    public var mode: ApprovalMode
+    public var created: Date
+
+    public init(
+        id: String,
+        project: ProjectIdentity,
+        provider: ProviderConfiguration,
+        mode: ApprovalMode,
+        created: Date,
+    ) {
+        self.id = id
+        self.project = project
+        self.provider = provider
+        self.mode = mode
+        self.created = created
+    }
 }
 
-/// Persists `sessions/<id>/` (`session.json`, `events.jsonl`, `transcript.json`).
-/// Coalesces streamed text/thinking deltas up to `recordBytes` or `recordDeadline` while writing every
-/// other event immediately; `attach(afterSeq:)` replays historical records off-actor before going live.
-actor SessionEventLog {
-    let directory: URL
+/// `~/Documents/wiki.qaq.apelin/sessions/<id>/`: `session.json`,
+/// `events.jsonl` (one `SessionEventRecord` per line, sequence numbers from
+/// 1, appended before delivery) and `transcript.json` (the model
+/// conversation, rewritten at the end of every run so a restarted
+/// `apelin-agent` resumes it).
+///
+/// Streamed text is coalesced before it is written: a `textDelta` or
+/// `thinkingDelta` joins the pending record of its kind, which is written
+/// once it holds 512 bytes, 250 ms after its first delta, before any other
+/// event, and on `close()`. Its record is the same event with longer text,
+/// so the text, its order and every message's bounds are what they were,
+/// and an older build reads the log as it always has. A process killed
+/// mid-stream loses at most that pending record — under 512 bytes, under
+/// 250 ms of streamed text —, never any other event: those are on disk
+/// before `append` returns.
+///
+/// The event log is the only thing an app reattaches to: `attach(afterSeq:)`
+/// replays from disk and continues live, with no gap and no duplicate, in
+/// the file's order. The replay reads the file outside this actor, up to
+/// where it ended at the attach; what is written from then on is held for
+/// that subscriber and follows once the replay has read the rest, so an
+/// append never waits for a replay.
+public actor SessionEventLog {
+    public let directory: URL
+    /// What the log held when it was opened, read in the pass that found
+    /// its end: what a session needs to carry on, so nothing reads the log
+    /// again for it.
     let opened: Summary
     private let events: URL
     private var nextSeq: UInt64
+    /// The bytes the whole lines take up: where the next one goes.
     private var length: UInt64
     private var handle: FileHandle?
     private var pending: PendingDelta?
+    /// Writes the pending delta when its 250 ms are up.
     private var deadline: Task<Void, Never>?
     private var subscribers: [UUID: Subscriber] = [:]
+    /// Complete records for history snapshots, loaded lazily once per open.
+    /// The opening scan keeps only a summary: treating its selected records
+    /// as the whole history silently drops replies from forks after a reopen.
+    /// Nil until the first snapshot reads the file; subsequent writes append
+    /// to the cache. A failed read leaves it nil and must fail the snapshot.
+    private var written: [SessionEventRecord]?
+    /// Lines decoded in full: by the opening scan, which decodes only the
+    /// few `opened` needs, by every replay and by `records(afterSeq:)`.
+    /// What a test holds an open to.
     private(set) var decodes: Int
-
     private let encoder: JSONEncoder = {
-        let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; e.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]; return e
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return encoder
     }()
 
-    static let decoder: JSONDecoder = { let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601; return d }()
+    static let decoder: JSONDecoder = {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }()
 
+    /// A pending delta is written once it holds this many bytes of UTF-8…
     static let recordBytes = 512
+    /// …or this long after its first delta.
     static let recordDeadline: Duration = .milliseconds(250)
-    static let replayChunkBytes = 1 << 20
 
-    private static let newline = UInt8(ascii: "\n")
-    private static let quote = UInt8(ascii: "\"")
-    private static let dateKey = Array(#"{"date":""#.utf8)
-    private static let eventKey = Array(#"","event":{""#.utf8)
-
-    struct Summary: Sendable, Equatable {
-        var lastSeq: UInt64 = 0
-        var userMessageIDs: Set<UUID> = []
-        var hasTitle = false
-        var openApprovals: [String] = []
-
-        /// Event kinds decoded during the opening scan (all others are skipped by byte inspection).
-        static let kinds: Set<String> = ["userMessage", "titleUpdated", "approvalRequested", "approvalResolved"]
-
-        init() {}
-        init(_ records: [SessionEventRecord]) {
-            records.forEach { add($0) }
-        }
-
-        mutating func add(_ record: SessionEventRecord) {
-            lastSeq = record.seq
-            switch record.event {
-            case let .userMessage(id, _, _): userMessageIDs.insert(id)
-            case .titleUpdated: hasTitle = true
-            case let .approvalRequested(request): openApprovals.append(request.id)
-            case let .approvalResolved(id, _): openApprovals.removeAll { $0 == id }
-            default: break
-            }
-        }
-    }
-
+    /// Streamed text not written yet: one kind's deltas, joined.
     private struct PendingDelta {
         var thinking: Bool
         var text: String
+        /// When its first delta came: the record's date.
         var date: Date
+
         var event: AgentSessionEvent {
             thinking ? .thinkingDelta(text) : .textDelta(text)
         }
@@ -93,14 +119,19 @@ actor SessionEventLog {
 
     private final class Subscriber {
         let continuation: AsyncStream<SessionEventRecord>.Continuation
+        /// While its replay reads the file: the records written since the
+        /// attach, yielded once the replay has read the rest.
         var held: [SessionEventRecord]?
         var replay: Task<Void, Never>?
+
         init(_ continuation: AsyncStream<SessionEventRecord>.Continuation) {
             self.continuation = continuation
         }
     }
 
-    init(sessionsRoot: URL, sessionID: String) throws {
+    /// Opens (creating if needed) the directory for `sessionID` under
+    /// `sessionsRoot`, continuing the sequence after the last valid line.
+    public init(sessionsRoot: URL, sessionID: String) throws {
         guard Self.isValidSessionID(sessionID) else { throw SessionStoreError.invalidSessionID(sessionID) }
         let directory = sessionsRoot.appendingPathComponent(sessionID, isDirectory: true)
         try Self.makeDirectory(sessionsRoot)
@@ -114,6 +145,7 @@ actor SessionEventLog {
         let scan = try Self.scan(events)
         let handle = try FileHandle(forWritingTo: events)
         if scan.length < scan.size {
+            // Drop a torn last line so the next record starts on its own line.
             try handle.truncate(atOffset: UInt64(scan.length))
         }
         _ = try handle.seekToEnd()
@@ -124,55 +156,110 @@ actor SessionEventLog {
         nextSeq = scan.summary.lastSeq + 1
         length = UInt64(scan.length)
         decodes = scan.decodes
+        written = scan.summary.lastSeq == 0 ? [] : nil
     }
 
-    static func isValidSessionID(_ id: String) -> Bool {
+    /// Session ids are UUIDs, so one can never name a path.
+    public static func isValidSessionID(_ id: String) -> Bool {
         UUID(uuidString: id) != nil
     }
 
-    var lastSeq: UInt64 {
+    /// The last record written. A pending delta has no number until it is.
+    public var lastSeq: UInt64 {
         nextSeq - 1
     }
 
-    func append(_ event: AgentSessionEvent) throws {
+    /// Writes the event, the pending delta first, then delivers it. A
+    /// `textDelta` or `thinkingDelta` joins the pending record instead,
+    /// written as the type's comment says. After `close()` nothing is.
+    public func append(_ event: AgentSessionEvent) throws {
         guard handle != nil else { return }
         switch event {
-        case let .textDelta(text): try join(text, thinking: false)
-        case let .thinkingDelta(text): try join(text, thinking: true)
-        default: try flush(); try write(event, date: Date())
+        case let .textDelta(text):
+            try join(text, thinking: false)
+        case let .thinkingDelta(text):
+            try join(text, thinking: true)
+        default:
+            try flush()
+            try write(event, date: Date())
         }
     }
 
-    /// Replays records after `afterSeq` off-actor, then switches to live delivery without gaps or duplicates.
-    func attach(afterSeq: UInt64, pausing pause: (@Sendable () async -> Void)? = nil) throws -> AsyncStream<SessionEventRecord> {
+    /// Every record after `afterSeq` from disk, then live ones. It returns
+    /// at once; the records already written are read outside this actor.
+    public func attach(afterSeq: UInt64) throws -> AsyncStream<SessionEventRecord> {
+        try attach(afterSeq: afterSeq, pausing: nil)
+    }
+
+    /// `pause`: awaited by the replay after each chunk it has yielded, so a
+    /// test can append while one is under way; nil in the worker.
+    func attach(
+        afterSeq: UInt64,
+        pausing pause: (@Sendable () async -> Void)?,
+    ) throws -> AsyncStream<SessionEventRecord> {
         guard handle != nil else { throw SessionStoreError.io("the session's event log is closed") }
         let (stream, continuation) = AsyncStream<SessionEventRecord>.makeStream(bufferingPolicy: .unbounded)
         let id = UUID()
         let subscriber = Subscriber(continuation)
         subscribers[id] = subscriber
-        continuation.onTermination = { [weak self] _ in Task { await self?.detach(id) } }
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.detach(id) }
+        }
         if afterSeq < lastSeq {
+            // Everything written so far lies before `length`; what is
+            // written from now on is held until the replay has read that.
             subscriber.held = []
             let (events, length, lastSeq) = (events, length, lastSeq)
             subscriber.replay = Task.detached {
-                let decodes = await Self.replay(events, length: length, afterSeq: afterSeq, lastSeq: lastSeq, to: continuation, pausing: pause)
+                let decodes = await Self.replay(
+                    events,
+                    length: length,
+                    afterSeq: afterSeq,
+                    lastSeq: lastSeq,
+                    to: continuation,
+                    pausing: pause,
+                )
                 await self.replayEnded(id, decodes: decodes)
             }
         }
         return stream
     }
 
-    func records(afterSeq: UInt64) throws -> [SessionEventRecord] {
+    /// The on-disk boundary a worker marks as historical when reopening.
+    public func replayBoundary() throws -> UInt64 {
+        try flush()
+        return nextSeq - 1
+    }
+
+    /// Every record after `afterSeq`, read at once with the pending delta
+    /// written first: for tests and small logs. A damaged line anywhere but
+    /// last is an error here.
+    public func records(afterSeq: UInt64) throws -> [SessionEventRecord] {
         try flush()
         let read = try Self.readRecords(events)
         decodes += read.decodes
         return read.records.filter { $0.seq > afterSeq }
     }
 
-    func close() {
+    /// Full snapshot input, never the opening summary or a partial replay.
+    /// No suspension between the read and cache publication: every append
+    /// before this call is on disk, and every later append updates the cache.
+    func historyRecords() throws -> [SessionEventRecord] {
+        try flush()
+        if let written { return written }
+        let read = try Self.readRecords(events)
+        decodes += read.decodes
+        written = read.records
+        return read.records
+    }
+
+    /// Writes the pending delta, ends every subscriber's stream and closes
+    /// the file.
+    public func close() {
         try? flush()
         for subscriber in subscribers.values {
-            subscriber.replay?.cancel(); subscriber.continuation.finish()
+            subscriber.replay?.cancel()
+            subscriber.continuation.finish()
         }
         subscribers.removeAll()
         try? handle?.close()
@@ -183,6 +270,8 @@ actor SessionEventLog {
         subscribers.removeValue(forKey: id)?.replay?.cancel()
     }
 
+    /// The replay has yielded what the file held at the attach: the records
+    /// written since follow, and the subscriber is live.
     private func replayEnded(_ id: UUID, decodes: Int) {
         self.decodes += decodes
         guard let subscriber = subscribers[id] else { return }
@@ -213,11 +302,17 @@ actor SessionEventLog {
         }
     }
 
+    /// A pending delta's 250 ms are up. A write that fails here is tried
+    /// again by the next append, which reports it.
     private func deadlinePassed() {
-        guard !Task.isCancelled else { return }; try? flush()
+        // a flush that came first cancelled this deadline
+        guard !Task.isCancelled else { return }
+        try? flush()
     }
 
-    private func flush() throws {
+    /// Writes the pending delta, if there is one. Snapshot input flushes it
+    /// before reading the file or returning the complete cache.
+    func flush() throws {
         deadline?.cancel()
         deadline = nil
         guard let pending else { return }
@@ -229,15 +324,17 @@ actor SessionEventLog {
         guard let handle else { return }
         let record = SessionEventRecord(seq: nextSeq, date: date, event: event)
         var line = try encoder.encode(record)
-        line.append(Self.newline)
+        line.append(0x0A)
         do {
             try handle.write(contentsOf: line)
         } catch {
+            // A line written in part would run into the next one.
             try? handle.truncate(atOffset: length)
             throw error
         }
         length += UInt64(line.count)
         nextSeq += 1
+        written?.append(record)
         for subscriber in subscribers.values {
             if subscriber.held == nil {
                 subscriber.continuation.yield(record)
@@ -249,26 +346,24 @@ actor SessionEventLog {
 
     // MARK: - Metadata and transcript
 
-    func writeMetadata(_ metadata: SessionMetadata) throws {
+    public func writeMetadata(_ metadata: SessionMetadata) throws {
         try writeAtomically(encoder.encode(metadata), name: "session.json")
     }
 
-    func readMetadata() throws -> SessionMetadata? {
-        try readJSON("session.json")
+    public func readMetadata() throws -> SessionMetadata? {
+        let url = directory.appendingPathComponent("session.json")
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return try Self.decoder.decode(SessionMetadata.self, from: Data(contentsOf: url))
     }
 
-    func writeTranscript(_ messages: [Message]) throws {
+    public func writeTranscript(_ messages: [Message]) throws {
         try writeAtomically(encoder.encode(messages), name: "transcript.json")
     }
 
-    func readTranscript() throws -> [Message] {
-        try readJSON("transcript.json") ?? []
-    }
-
-    private func readJSON<T: Decodable>(_ name: String) throws -> T? {
-        let url = directory.appendingPathComponent(name)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return try Self.decoder.decode(T.self, from: Data(contentsOf: url))
+    public func readTranscript() throws -> [Message] {
+        let url = directory.appendingPathComponent("transcript.json")
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        return try Self.decoder.decode([Message].self, from: Data(contentsOf: url))
     }
 
     private func writeAtomically(_ data: Data, name: String) throws {
@@ -283,164 +378,18 @@ actor SessionEventLog {
         }
     }
 
+    // MARK: - Helpers
+
     private static func makeDirectory(_ url: URL) throws {
         var isDirectory: ObjCBool = false
         if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) {
             guard isDirectory.boolValue else { throw SessionStoreError.io("\(url.lastPathComponent) is not a folder") }
             return
         }
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    }
-
-    // MARK: - Reading & replay
-
-    /// Single-pass opening scan: drops a torn trailing line and decodes only `Summary.kinds` plus the last line.
-    static func scan(_ url: URL) throws -> (summary: Summary, length: Int, size: Int, decodes: Int) {
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        return try data.withUnsafeBytes { bytes in
-            var summary = Summary()
-            var decodes = 0
-            func decode(_ line: Range<Int>) -> SessionEventRecord? {
-                decodes += 1
-                return try? decoder.decode(SessionEventRecord.self, from: Data(UnsafeRawBufferPointer(rebasing: bytes[line])))
-            }
-            var length = bytes.count
-            while length > 0, bytes[length - 1] != newline {
-                length -= 1
-            }
-            let last = lastLine(in: bytes, before: length)
-            var number = 0
-            try forEachLine(in: bytes, upTo: last?.lowerBound ?? 0) { line in
-                number += 1
-                if let kind = kind(of: UnsafeRawBufferPointer(rebasing: bytes[line])), !Summary.kinds.contains(kind) {
-                    return
-                }
-                guard let record = decode(line) else { throw SessionStoreError.corrupt("line \(number)") }
-                summary.add(record)
-            }
-            guard let last else { return (summary, length, bytes.count, decodes) }
-            number += 1
-            if let record = decode(last) {
-                summary.add(record)
-            } else if length < bytes.count {
-                // The torn write is after this line, so this line itself is corrupt.
-                throw SessionStoreError.corrupt("line \(number)")
-            } else {
-                length = last.lowerBound
-                summary.lastSeq = 0
-                if let previous = lastLine(in: bytes, before: length) {
-                    guard let record = decode(previous) else { throw SessionStoreError.corrupt("line \(number - 1)") }
-                    summary.lastSeq = record.seq
-                }
-            }
-            return (summary, length, bytes.count, decodes)
-        }
-    }
-
-    /// Reads the event case name from a sorted-key JSONL prefix (`{"date":"…","event":{"<case>":`) without decoding.
-    static func kind(of line: UnsafeRawBufferPointer) -> String? {
-        guard let base = line.baseAddress, line.count > dateKey.count,
-              memcmp(base, dateKey, dateKey.count) == 0,
-              let dateEnd = memchr(base + dateKey.count, Int32(quote), min(40, line.count - dateKey.count))
-        else { return nil }
-        let eventStart = base.distance(to: UnsafeRawPointer(dateEnd))
-        let kindStart = eventStart + eventKey.count
-        guard line.count > kindStart, memcmp(base + eventStart, eventKey, eventKey.count) == 0,
-              let kindQuote = memchr(base + kindStart, Int32(quote), min(64, line.count - kindStart))
-        else { return nil }
-        let kindEnd = base.distance(to: UnsafeRawPointer(kindQuote))
-        guard kindEnd > kindStart, kindEnd + 1 < line.count, line[kindEnd + 1] == UInt8(ascii: ":") else { return nil }
-        let name = UnsafeRawBufferPointer(rebasing: line[kindStart ..< kindEnd])
-        guard name.allSatisfy(isNameByte) else { return nil }
-        return String(decoding: name, as: UTF8.self)
-    }
-
-    private static func isNameByte(_ b: UInt8) -> Bool {
-        (UInt8(ascii: "a") ... UInt8(ascii: "z")).contains(b) || (UInt8(ascii: "A") ... UInt8(ascii: "Z")).contains(b) || (UInt8(ascii: "0") ... UInt8(ascii: "9")).contains(b)
-    }
-
-    /// Streams records after `afterSeq` from the first `length` bytes in chunks; corrupt lines become inline error records.
-    static func replay(_ url: URL, length: UInt64, afterSeq: UInt64, lastSeq: UInt64, to continuation: AsyncStream<SessionEventRecord>.Continuation, pausing pause: (@Sendable () async -> Void)?) async -> Int {
-        var (decodes, seq): (Int, UInt64) = (0, 0)
-        do {
-            let file = try FileHandle(forReadingFrom: url)
-            defer { try? file.close() }
-            var (offset, carry): (UInt64, Data) = (0, Data())
-            while offset < length {
-                try Task.checkCancellation()
-                guard let chunk = try file.read(upToCount: Int(min(UInt64(replayChunkBytes), length - offset))), !chunk.isEmpty else {
-                    throw SessionStoreError.io("events.jsonl ended early")
-                }
-                offset += UInt64(chunk.count)
-                carry.append(chunk)
-                var records: [SessionEventRecord] = []
-                let read = carry.withUnsafeBytes { bytes in
-                    forEachLine(in: bytes, upTo: bytes.count) { line in
-                        decodes += 1
-                        let data = Data(UnsafeRawBufferPointer(rebasing: bytes[line]))
-                        let record = (try? decoder.decode(SessionEventRecord.self, from: data))
-                            ?? SessionEventRecord(seq: seq + 1, date: Date(), event: .error(message: "Part of this chat's history could not be read."))
-                        seq = record.seq
-                        records.append(record)
-                    }
-                }
-                carry = carry.subdata(in: read ..< carry.count)
-                for record in records where record.seq > afterSeq {
-                    continuation.yield(record)
-                }
-                await pause?()
-            }
-        } catch is CancellationError {
-            // Subscriber detached.
-        } catch {
-            if seq < lastSeq {
-                continuation.yield(SessionEventRecord(seq: lastSeq, date: Date(), event: .error(message: "The rest of this chat's history could not be read: \(error.localizedDescription)")))
-            }
-        }
-        return decodes
-    }
-
-    /// Reads all valid records (dropping a torn last line; throwing on earlier damage).
-    static func readRecords(_ url: URL) throws -> (records: [SessionEventRecord], decodes: Int) {
-        guard FileManager.default.fileExists(atPath: url.path) else { return ([], 0) }
-        let lines = try Data(contentsOf: url).split(separator: newline, omittingEmptySubsequences: true)
-        var records: [SessionEventRecord] = []
-        for (index, line) in lines.enumerated() {
-            do {
-                try records.append(decoder.decode(SessionEventRecord.self, from: Data(line)))
-            } catch {
-                if index == lines.count - 1 {
-                    break
-                }
-                throw SessionStoreError.corrupt("line \(index + 1)")
-            }
-        }
-        return (records, lines.count)
-    }
-
-    @discardableResult
-    private static func forEachLine(in bytes: UnsafeRawBufferPointer, upTo end: Int, _ body: (Range<Int>) throws -> Void) rethrows -> Int {
-        guard let base = bytes.baseAddress else { return 0 }
-        var start = 0
-        while start < end, let found = memchr(base + start, Int32(newline), end - start) {
-            let stop = base.distance(to: UnsafeRawPointer(found))
-            if stop > start {
-                try body(start ..< stop)
-            }
-            start = stop + 1
-        }
-        return start
-    }
-
-    private static func lastLine(in bytes: UnsafeRawBufferPointer, before end: Int) -> Range<Int>? {
-        var stop = end
-        while stop > 0, bytes[stop - 1] == newline {
-            stop -= 1
-        }
-        var start = stop
-        while start > 0, bytes[start - 1] != newline {
-            start -= 1
-        }
-        return start < stop ? start ..< stop : nil
+        try FileManager.default.createDirectory(
+            at: url,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700],
+        )
     }
 }

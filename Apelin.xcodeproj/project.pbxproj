@@ -42,7 +42,10 @@
 		A20000000000000000000171 /* Runestone in Frameworks */ = {isa = PBXBuildFile; productRef = A20000000000000000000170 /* Runestone */; };
 		A20000000000000000000173 /* RunestoneLanguageSupport in Frameworks */ = {isa = PBXBuildFile; productRef = A20000000000000000000172 /* RunestoneLanguageSupport */; };
 		A20000000000000000000175 /* RunestoneThemeSupport in Frameworks */ = {isa = PBXBuildFile; productRef = A20000000000000000000174 /* RunestoneThemeSupport */; };
+		A20000000000000000000181 /* GhosttyTerminal in Frameworks */ = {isa = PBXBuildFile; productRef = A20000000000000000000180 /* GhosttyTerminal */; };
+		A20000000000000000000191 /* GhosttyTheme in Frameworks */ = {isa = PBXBuildFile; productRef = A20000000000000000000190 /* GhosttyTheme */; };
 		A30000000000000000000111 /* SPIndicator in Frameworks */ = {isa = PBXBuildFile; productRef = A30000000000000000000110 /* SPIndicator */; };
+		A30000000000000000000121 /* AlertController in Frameworks */ = {isa = PBXBuildFile; productRef = A30000000000000000000120 /* AlertController */; };
 		A30000000000000000000131 /* Then in Frameworks */ = {isa = PBXBuildFile; productRef = A30000000000000000000130 /* Then */; };
 		A30000000000000000000141 /* SnapKit in Frameworks */ = {isa = PBXBuildFile; productRef = A30000000000000000000140 /* SnapKit */; };
 		A30000000000000000000151 /* SwifterSwift in Frameworks */ = {isa = PBXBuildFile; productRef = A30000000000000000000150 /* SwifterSwift */; };
@@ -258,7 +261,10 @@
 				A20000000000000000000171 /* Runestone in Frameworks */,
 				A20000000000000000000173 /* RunestoneLanguageSupport in Frameworks */,
 				A20000000000000000000175 /* RunestoneThemeSupport in Frameworks */,
+				A20000000000000000000181 /* GhosttyTerminal in Frameworks */,
+				A20000000000000000000191 /* GhosttyTheme in Frameworks */,
 				A30000000000000000000111 /* SPIndicator in Frameworks */,
+				A30000000000000000000121 /* AlertController in Frameworks */,
 				A30000000000000000000131 /* Then in Frameworks */,
 				A30000000000000000000141 /* SnapKit in Frameworks */,
 				A30000000000000000000151 /* SwifterSwift in Frameworks */,
@@ -403,7 +409,10 @@
 				A20000000000000000000170 /* Runestone */,
 				A20000000000000000000172 /* RunestoneLanguageSupport */,
 				A20000000000000000000174 /* RunestoneThemeSupport */,
+				A20000000000000000000180 /* GhosttyTerminal */,
+				A20000000000000000000190 /* GhosttyTheme */,
 				A30000000000000000000110 /* SPIndicator */,
+				A30000000000000000000120 /* AlertController */,
 				A30000000000000000000130 /* Then */,
 				A30000000000000000000140 /* SnapKit */,
 				A30000000000000000000150 /* SwifterSwift */,
@@ -625,7 +634,9 @@
 				A20000000000000000000002 /* XCRemoteSwiftPackageReference "ListViewKit" */,
 				A20000000000000000000003 /* XCRemoteSwiftPackageReference "Litext" */,
 				A20000000000000000000004 /* XCRemoteSwiftPackageReference "MarkdownView" */,
+				A20000000000000000000006 /* XCRemoteSwiftPackageReference "libghostty-spm" */,
 				A30000000000000000000001 /* XCRemoteSwiftPackageReference "SPIndicator" */,
+				A30000000000000000000002 /* XCRemoteSwiftPackageReference "AlertController" */,
 				A30000000000000000000003 /* XCRemoteSwiftPackageReference "Then" */,
 				A30000000000000000000004 /* XCRemoteSwiftPackageReference "SnapKit" */,
 				A30000000000000000000005 /* XCRemoteSwiftPackageReference "SwifterSwift" */,
@@ -1195,7 +1206,7 @@
 			repositoryURL = "https://github.com/Lakr233/ListViewKit";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 4.12.0;
+				minimumVersion = 4.6.1;
 			};
 		};
 		A20000000000000000000003 /* XCRemoteSwiftPackageReference "Litext" */ = {
@@ -1203,7 +1214,7 @@
 			repositoryURL = "https://github.com/Lakr233/Litext";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 3.8.3;
+				minimumVersion = 3.6.5;
 			};
 		};
 		A20000000000000000000004 /* XCRemoteSwiftPackageReference "MarkdownView" */ = {
@@ -1211,7 +1222,15 @@
 			repositoryURL = "https://github.com/Lakr233/MarkdownView";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 4.9.4;
+				minimumVersion = 4.8.5;
+			};
+		};
+		A20000000000000000000006 /* XCRemoteSwiftPackageReference "libghostty-spm" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/Lakr233/libghostty-spm";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 2.2.2026101502;
 			};
 		};
 		A30000000000000000000001 /* XCRemoteSwiftPackageReference "SPIndicator" */ = {
@@ -1220,6 +1239,14 @@
 			requirement = {
 				kind = upToNextMajorVersion;
 				minimumVersion = 1.6.5;
+			};
+		};
+		A30000000000000000000002 /* XCRemoteSwiftPackageReference "AlertController" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/Lakr233/AlertController";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 3.0.0;
 			};
 		};
 		A30000000000000000000003 /* XCRemoteSwiftPackageReference "Then" */ = {
@@ -1440,10 +1467,25 @@
 			package = A20000000000000000000007 /* XCLocalSwiftPackageReference "Packages/Runestone" */;
 			productName = RunestoneThemeSupport;
 		};
+		A20000000000000000000180 /* GhosttyTerminal */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A20000000000000000000006 /* XCRemoteSwiftPackageReference "libghostty-spm" */;
+			productName = GhosttyTerminal;
+		};
+		A20000000000000000000190 /* GhosttyTheme */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A20000000000000000000006 /* XCRemoteSwiftPackageReference "libghostty-spm" */;
+			productName = GhosttyTheme;
+		};
 		A30000000000000000000110 /* SPIndicator */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = A30000000000000000000001 /* XCRemoteSwiftPackageReference "SPIndicator" */;
 			productName = SPIndicator;
+		};
+		A30000000000000000000120 /* AlertController */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A30000000000000000000002 /* XCRemoteSwiftPackageReference "AlertController" */;
+			productName = AlertController;
 		};
 		A30000000000000000000130 /* Then */ = {
 			isa = XCSwiftPackageProductDependency;

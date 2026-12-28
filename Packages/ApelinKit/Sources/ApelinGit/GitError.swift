@@ -1,11 +1,51 @@
-internal import ApelinGitOptions
 internal import GitKit
 import Foundation
 
+/// What a libgit2 call failed with: the error class and the message libgit2
+/// left on this thread.
 public struct GitError: Error, CustomStringConvertible, Sendable, Equatable {
     public enum Kind: String, Sendable, Equatable {
-        case cancelled, notFound, invalid, conflict, notFastForward, rejected
-        case remoteChanged, localChanged, headChanged, uncommitted, authenticationFailed, failed
+        /// The caller stopped the work (a progress callback said no).
+        case cancelled
+        /// The thing asked for is not there: no repository, no such path.
+        case notFound
+        /// The request makes no sense for this repository's state: nothing to
+        /// commit, an unborn HEAD where a commit is needed, a bad path.
+        case invalid
+        /// The work would lose or overwrite something, so nothing was done:
+        /// a checkout over a change or a file already in the work tree, or a
+        /// clone into a folder that is already there.
+        case conflict
+        /// A checkout or a merge the uncommitted changes are in the way of:
+        /// the work tree has to be committed or set aside first.
+        case dirtyTree
+        /// A restore of a path the index does not hold: nothing committed is
+        /// there to bring back.
+        case notTracked
+        /// A deletion of a path the index holds, which only ever takes what
+        /// git is not keeping.
+        case tracked
+        /// A pull that is not a fast-forward: the branch has commits its
+        /// upstream does not, so moving it would lose them.
+        case notFastForward
+        /// The remote refused a push: its branch has commits this one does
+        /// not, or a hook of its said no.
+        case rejected
+        /// A forced push's lease did not hold: the remote's branch is not at
+        /// the commit the push was to replace, or the remote has no such
+        /// branch. Nothing was pushed.
+        case remoteChanged
+        /// A forced push's local branch is not at the commit it was to send.
+        /// Nothing was pushed.
+        case localChanged
+        /// A squash's branch is not at the commit it was to replace, or moved
+        /// while it was squashed. Nothing was squashed.
+        case headChanged
+        /// The remote asked for a sign-in and had none, or refused the one
+        /// it was given.
+        case authenticationFailed
+        /// Anything else libgit2 reported.
+        case failed
     }
 
     public var kind: Kind
@@ -20,8 +60,12 @@ public struct GitError: Error, CustomStringConvertible, Sendable, Equatable {
         message
     }
 
+    /// The error libgit2 just reported for `code`.
     static func last(_ code: Int32, _ what: String) -> GitError {
-        let detail = git_error_last()?.pointee.message.map { String(cString: $0) } ?? "libgit2 error \(code)"
+        var detail = "libgit2 error \(code)"
+        if let error = git_error_last(), let message = error.pointee.message {
+            detail = String(cString: message)
+        }
         let kind: Kind = switch code {
         case GIT_EUSER.rawValue: .cancelled
         case GIT_ENOTFOUND.rawValue: .notFound
@@ -34,36 +78,21 @@ public struct GitError: Error, CustomStringConvertible, Sendable, Equatable {
         return GitError(kind, "\(what): \(detail)")
     }
 
-    static func check(_ code: Int32, _ what: @autoclosure () -> String) throws {
+    /// Throws the last libgit2 error when `code` is negative.
+    @discardableResult
+    static func check(_ code: Int32, _ what: @autoclosure () -> String) throws -> Int32 {
         guard code >= 0 else { throw last(code, what()) }
+        return code
     }
 }
 
-/// Initialised once per process and never shut down: the worker lives as long as the host keeps it.
+/// libgit2 is initialised once per process and never shut down: the worker
+/// lives as long as the host keeps it.
 enum GitLibrary {
-    static let connectTimeout: Int32 = 30000
-    /// Git's own keep-alive is every 5 s, so only a stalled server stays silent this long.
-    static let serverTimeout: Int32 = 120_000
-
     private static let initialised: Bool = {
         git_libgit2_init()
-        // By default libgit2 waits on a silent server forever, stalling the task and conversation (#59).
-        _ = apelin_git_set_option(Int32(GIT_OPT_SET_SERVER_CONNECT_TIMEOUT.rawValue), connectTimeout)
-        setServerTimeout(serverTimeout)
         return true
     }()
-
-    static func setServerTimeout(_ milliseconds: Int32) {
-        _ = apelin_git_set_option(Int32(GIT_OPT_SET_SERVER_TIMEOUT.rawValue), milliseconds)
-    }
-
-    static var timeouts: (connect: Int32?, server: Int32?) {
-        func read(_ option: git_libgit2_opt_t) -> Int32? {
-            var value: Int32 = 0
-            return apelin_git_get_option(Int32(option.rawValue), &value) == 0 ? value : nil
-        }
-        return (read(GIT_OPT_GET_SERVER_CONNECT_TIMEOUT), read(GIT_OPT_GET_SERVER_TIMEOUT))
-    }
 
     static func ensure() {
         _ = initialised

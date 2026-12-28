@@ -1,7 +1,11 @@
+// Lakr233's Inhouse Code, from FlowDown.
+// I CAN DO WHAT THE FUCK I WANT.
+
 import ImageIO
 import QuickLook
 import UniformTypeIdentifiers
 
+/// Quick Look owns the view; this controller owns the temporary preview copy.
 final class ComposerAttachmentPreview: QLPreviewController, QLPreviewControllerDataSource {
     private let directory: URL
     private let files: [URL]
@@ -11,12 +15,11 @@ final class ComposerAttachmentPreview: QLPreviewController, QLPreviewControllerD
     }
 
     init(attachments: [ComposerAttachment], selectedID: UUID) throws {
-        let selected = attachments.firstIndex { $0.id == selectedID } ?? 0
-        let pages = attachments.map(\.previewPages)
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
         self.directory = directory
         do {
-            files = try pages.joined().enumerated().map { index, attachment in
+            files = try attachments.enumerated().map { index, attachment in
                 let folder = directory.appendingPathComponent(String(index), isDirectory: true)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 var name = (attachment.name as NSString).lastPathComponent
@@ -37,7 +40,7 @@ final class ComposerAttachmentPreview: QLPreviewController, QLPreviewControllerD
         }
         super.init(nibName: nil, bundle: nil)
         dataSource = self
-        currentPreviewItemIndex = pages.prefix(selected).reduce(0) { $0 + $1.count }
+        currentPreviewItemIndex = attachments.firstIndex { $0.id == selectedID } ?? 0
     }
 
     @available(*, unavailable)
@@ -53,13 +56,5 @@ final class ComposerAttachmentPreview: QLPreviewController, QLPreviewControllerD
 
     @objc dynamic func previewController(_: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
         files[index] as NSURL
-    }
-}
-
-private extension ComposerAttachment {
-    /// A video that was too large to attach has only its frames to show.
-    var previewPages: [ComposerAttachment] {
-        guard let video, data.isEmpty else { return [self] }
-        return video.frames.map { ComposerAttachment(name: VideoFramePlan.frameName(video: name, time: $0.time), data: $0.data, isImage: true) }
     }
 }

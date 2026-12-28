@@ -3,7 +3,11 @@ import ApelinProtocol
 import Darwin
 import Foundation
 
-/// Registered SDK trees (`SDKs/<id>/`) committed atomically via `SDKs/.registry/<id>.json`.
+/// The registered SDKs: each tree at `SDKs/<CanonicalName>-<sha8>/` and its
+/// record at `SDKs/.registry/<id>.json`. Registering moves a checked staging
+/// tree into place with one `rename` and then renames its record in — the
+/// record is the commit point, so a tree without one is an interrupted
+/// import and is never listed, and a record whose tree is gone is dropped.
 public struct SDKStore: Sendable {
     public let layout: EnvironmentLayout
 
@@ -12,16 +16,18 @@ public struct SDKStore: Sendable {
     }
 
     public func list() -> [SDKRecord] {
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: layout.sdkRegistry.path) else { return [] }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: layout.sdkRegistry.path) else {
+            return []
+        }
         return names.sorted().compactMap { name -> SDKRecord? in
             guard name.hasSuffix(".json"), !name.hasPrefix("."),
                   let record = try? JSONFile.read(SDKRecord.self, at: layout.sdkRegistry.appendingPathComponent(name)) ?? nil,
                   record.id + ".json" == name
             else { return nil }
             var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: tree(record.id).path, isDirectory: &isDirectory), isDirectory.boolValue else { return nil }
+            guard FileManager.default.fileExists(atPath: tree(record.id).path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else { return nil }
             var current = record
-            // Rebase stored bootstrap path after roothide reboots (issue #34).
             current.path = BootstrapRootPath.rebased(record.path, onto: layout.sdks.path)
             return current
         }
@@ -35,6 +41,10 @@ public struct SDKStore: Sendable {
         layout.sdks.appendingPathComponent(id, isDirectory: true)
     }
 
+    /// Moves the inspected tree at `root` (inside this task's staging) into
+    /// place and records it. An SDK with the same ID — the same name and
+    /// content — is already registered: that record is answered and the
+    /// staging copy left for the caller to remove.
     public func register(root: URL, inspection: SDKInspection, origin: String) throws -> SDKRecord {
         let identity = inspection.identity
         let id = identity.canonicalName + "-" + inspection.digest.prefix(8)
@@ -49,16 +59,23 @@ public struct SDKStore: Sendable {
         let destination = tree(id)
         var metadata = stat()
         if lstat(destination.path, &metadata) == 0 {
-            // Unregistered tree left by an interrupted import; replace it.
+            // A tree with no record: an import that stopped between the two
+            // renames. Its content is unverified; replace it.
             try FileManager.default.removeItem(at: destination)
         }
         guard rename(root.path, destination.path) == 0 else {
             throw ApelinError(.internal, "cannot move the SDK into place: \(String(cString: strerror(errno)))")
         }
         let record = SDKRecord(
-            id: id, canonicalName: identity.canonicalName, version: identity.version,
-            path: destination.path, targets: identity.targets, warnings: inspection.warnings,
-            digest: inspection.digest, swiftCompilerVersion: identity.swiftCompilerVersion, origin: origin,
+            id: id,
+            canonicalName: identity.canonicalName,
+            version: identity.version,
+            path: destination.path,
+            targets: identity.targets,
+            warnings: inspection.warnings,
+            digest: inspection.digest,
+            swiftCompilerVersion: identity.swiftCompilerVersion,
+            origin: origin,
         )
         let pending = layout.sdkRegistry.appendingPathComponent(".\(id).json.pending")
         try JSONFile.write(record, to: pending)
@@ -68,13 +85,20 @@ public struct SDKStore: Sendable {
         return record
     }
 
+    /// Unregisters and deletes an SDK no project binds.
     public func remove(_ id: String, projects: ProjectLocator) throws {
-        guard ProjectName.validate(id) == nil, let record = record(id) else { throw ApelinError(.notFound, "no SDK \(id.debugDescription)") }
+        guard ProjectName.validate(id) == nil, let record = record(id) else {
+            throw ApelinError(.notFound, "no SDK \(id.debugDescription)")
+        }
         let users = projects.projects(usingSDK: record.id)
         guard users.isEmpty else {
-            throw ApelinError(.conflict, "\(record.id) is used by \(users.joined(separator: ", ")); move them to another SDK first")
+            throw ApelinError(
+                .conflict,
+                "\(record.id) is used by \(users.joined(separator: ", ")); move them to another SDK first",
+            )
         }
-        // Unregister first so the SDK is gone even if tree deletion fails.
+        // Record first: from here on the SDK is not registered, whatever
+        // happens to the tree.
         try FileManager.default.removeItem(at: layout.sdkRegistry.appendingPathComponent(id + ".json"))
         try layout.make(layout.staging)
         let doomed = layout.staging.appendingPathComponent("removed-\(id)-\(UUID().uuidString)", isDirectory: true)
@@ -85,7 +109,11 @@ public struct SDKStore: Sendable {
         }
     }
 
-    /// Sweeps trees lacking any registry file (readable or not, issue #33); skips if registry is unreadable.
+    /// Trees left by an import that stopped before its record: removed.
+    /// A tree is an orphan only when no file in the registry names it —
+    /// readable or not: a record this version cannot read still holds its
+    /// SDK, which is a large download. When the registry cannot be listed
+    /// (it is there but does not read) nothing is swept.
     public func sweepOrphans() {
         let registry = layout.sdkRegistry.path
         let recordNames: [String]

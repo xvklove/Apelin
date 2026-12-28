@@ -1,8 +1,44 @@
+import ApelinAgent
 import ApelinProtocol
+import Dispatch
 import Foundation
 import KWWKAI
+import os
 
+/// The reasoning levels each WorkBuddy model was last seen offering, per
+/// store id, for ten minutes.
+///
+/// `fetch` reads the account's config, which names the models and their
+/// levels together, while the account list needs the same levels without a
+/// request of its own: what a fetch kept answers the list, and a model no
+/// fetch has covered yet falls back to the bundled rows. Ten minutes is
+/// what kwwk keeps a gate's own listing for: the config does not change
+/// often, and an account list is drawn every time Settings opens.
+final class WorkBuddyEffortCache: @unchecked Sendable {
+    static let shared = WorkBuddyEffortCache()
+
+    private let lock = NSLock()
+    private var entries: [String: (efforts: [String: [AgentReasoningEffort]], at: Date)] = [:]
+    private let lifetime: TimeInterval = 10 * 60
+
+    /// Objective-C cannot carry these dictionaries, so the accessors stay
+    /// plain (AGENTS.md ▸ Hard rules).
+    func efforts(for storeID: String) -> [String: [AgentReasoningEffort]]? {
+        lock.withLock {
+            guard let entry = entries[storeID], Date().timeIntervalSince(entry.at) < lifetime else { return nil }
+            return entry.efforts
+        }
+    }
+
+    func store(_ efforts: [String: [AgentReasoningEffort]], for storeID: String) {
+        lock.withLock { entries[storeID] = (efforts, Date()) }
+    }
+}
+
+/// The endpoint's model family is distinct from its wire format. DeepSeek's
+/// Anthropic endpoint accepts Claude aliases but still runs DeepSeek models.
 enum ProviderModels {
+    /// The extra a sign-in records its method in, where the provider offers more than one.
     static let signInMethodExtra = "apelinSignInMethod"
 
     static func usesAPIKey(_ provider: AgentProvider, credentials: OAuthCredentials) -> Bool {
@@ -16,128 +52,170 @@ enum ProviderModels {
         DeepSeekProvider.isOfficial(credentials)
     }
 
-    /// DeepSeek's Anthropic endpoint accepts Claude aliases but runs DeepSeek models.
+    /// The kwwk model catalog the account's models come from.
     private static func catalogKey(_ provider: AgentProvider, credentials: OAuthCredentials) -> String? {
-        provider == .deepSeek || isDeepSeek(credentials) ? "deepseek" : providerDescriptor(forStoreId: provider.kind.storeID)?.catalogKey
-    }
-
-    struct CatalogSummary: Sendable {
-        var models: [String]
-        var reasoningEfforts: [String: [AgentReasoningEffort]]
-        var serviceTiers: [String: [AgentServiceTier]]
-    }
-
-    static func catalogSummary(_ provider: AgentProvider, credentials: OAuthCredentials) -> CatalogSummary {
-        let catalogModels = catalogKey(provider, credentials: credentials).map { ModelsCatalog.models(for: $0) } ?? []
-        return CatalogSummary(
-            models: list(catalogModels: catalogModels, credentials: credentials),
-            reasoningEfforts: reasoningEfforts(provider, catalogModels: catalogModels),
-            serviceTiers: serviceTiers(catalogModels: catalogModels),
-        )
+        provider == .deepSeek || isDeepSeek(credentials) ? "deepseek" : providerDescriptor(forStoreId: provider.storeID)?.catalogKey
     }
 
     static func list(_ provider: AgentProvider, credentials: OAuthCredentials) -> [String] {
-        let catalogModels = catalogKey(provider, credentials: credentials).map { ModelsCatalog.models(for: $0) } ?? []
-        return list(catalogModels: catalogModels, credentials: credentials)
-    }
-
-    static func reasoningEfforts(_ provider: AgentProvider, credentials: OAuthCredentials) -> [String: [AgentReasoningEffort]] {
-        let catalogModels = catalogKey(provider, credentials: credentials).map { ModelsCatalog.models(for: $0) } ?? []
-        return reasoningEfforts(provider, catalogModels: catalogModels)
-    }
-
-    static func serviceTiers(_ provider: AgentProvider, credentials: OAuthCredentials) -> [String: [AgentServiceTier]] {
-        let catalogModels = catalogKey(provider, credentials: credentials).map { ModelsCatalog.models(for: $0) } ?? []
-        return serviceTiers(catalogModels: catalogModels)
-    }
-
-    private static func list(catalogModels: [Model], credentials: OAuthCredentials) -> [String] {
-        var models = catalogModels.map(\.id)
+        let catalog = catalogKey(provider, credentials: credentials)
+        var models = catalog.map { ModelsCatalog.models(for: $0).map(\.id) } ?? []
         if case let .string(model)? = credentials.extras[AgentSignInField.defaultModel.rawValue], !model.isEmpty {
-            models.removeAll { $0 == model }; models.insert(model, at: 0)
+            models.removeAll { $0 == model }
+            models.insert(model, at: 0)
         }
         return models
     }
 
-    private static func reasoningEfforts(_ provider: AgentProvider, catalogModels: [Model]) -> [String: [AgentReasoningEffort]] {
-        let live = WorkBuddyRoster.shared.kept(for: provider.storeID).map(reasoningEfforts(of:)) ?? [:]
-        return reasoningEfforts(of: catalogModels.filter(\.reasoning)).merging(live) { _, latest in latest }
+    /// What the catalogs say about an account's models, both answers at once:
+    /// the reasoning levels each model takes and what it was read as.
+    ///
+    /// An account list asks for both for every signed-in account, so they are
+    /// found together: kwwk's rows for the account's key first, then one
+    /// batched lookup over the catalogs Apelin reads for whatever those rows
+    /// did not name — `cn:deepseek-v4.1-flash` reasons, and at the levels
+    /// DeepSeek's entry gives it. One read of the two tables and one check of
+    /// models.dev's file serve the whole account, where a lookup per model and
+    /// per answer used to sit behind each of them.
+    struct CatalogFacts: Sendable {
+        var reasoningEfforts: [String: [AgentReasoningEffort]]
+        var capabilities: [String: AgentModelCapabilities]
     }
 
-    /// The levels each model offers, empty for one that does not reason.
-    static func reasoningEfforts(of models: [Model]) -> [String: [AgentReasoningEffort]] {
-        Dictionary(models.map { model in
-            (model.id, model.reasoning ? supportedThinkingLevels(model).compactMap { AgentReasoningEffort(rawValue: $0.rawValue) } : [])
-        }) { first, _ in first }
+    /// A model the live WorkBuddy config named keeps its own levels; one it did
+    /// not is what the catalogs say — see `fetch`, which fills the cache.
+    static func catalogFacts(
+        _ provider: AgentProvider,
+        credentials: OAuthCredentials,
+        models: [String],
+    ) -> CatalogFacts {
+        let started = DispatchTime.now().uptimeNanoseconds
+        let catalog = catalogKey(provider, credentials: credentials)
+        var efforts: [String: [AgentReasoningEffort]] = [:]
+        if let catalog {
+            for model in ModelsCatalog.models(for: catalog) where model.reasoning {
+                efforts[model.id] = supportedThinkingLevels(model).compactMap { AgentReasoningEffort(rawValue: $0.rawValue) }
+            }
+        }
+        // Nothing to read for an account with no model, and an empty batch
+        // would check models.dev's file for nothing.
+        let found: [String: ModelCatalogIndex.Entry] = models.isEmpty
+            ? [:]
+            : ModelCatalogIndex().entries(for: models, catalogKey: catalog)
+        for id in models where efforts[id] == nil {
+            guard let levels = found[id]?.reasoningEfforts, !levels.isEmpty else { continue }
+            efforts[id] = levels
+        }
+        var capabilities: [String: AgentModelCapabilities] = [:]
+        for id in models {
+            guard let entry = found[id] else { continue }
+            capabilities[id] = entry.capabilities
+        }
+        // A model the live config named keeps its own levels; one it did not
+        // is what the catalogs above say.
+        let levels = efforts.merging(WorkBuddyEffortCache.shared.efforts(for: provider.storeID) ?? [:]) { _, live in live }
+        // Says in the device log how the catalogs read this account's models: a
+        // model with no entry and a page that has not reloaded look the same on
+        // screen, and this tells the two apart. The timing is the whole read:
+        // the bundled rows and the batched lookup, never a credential.
+        Logger(subsystem: "wiki.qaq.apelin", category: "ModelCatalog")
+            .notice("named \(capabilities.count, privacy: .public) of \(models.count, privacy: .public) \(provider.storeID, privacy: .public) models, key \(catalog ?? "-", privacy: .public), \(Int((DispatchTime.now().uptimeNanoseconds &- started) / 1_000_000), privacy: .public) ms")
+        return CatalogFacts(reasoningEfforts: levels, capabilities: capabilities)
     }
 
-    private static func serviceTiers(catalogModels: [Model]) -> [String: [AgentServiceTier]] {
-        Dictionary(uniqueKeysWithValues: catalogModels.compactMap { model in
+    /// The reasoning levels each model takes, keyed by its id.
+    static func reasoningEfforts(
+        _ provider: AgentProvider,
+        credentials: OAuthCredentials,
+        models: [String] = [],
+    ) -> [String: [AgentReasoningEffort]] {
+        catalogFacts(provider, credentials: credentials, models: models).reasoningEfforts
+    }
+
+    /// What the catalogs say about each of the account's models, for the
+    /// settings page to name and to fill its overrides from.
+    static func capabilities(
+        _ provider: AgentProvider,
+        credentials: OAuthCredentials,
+        models: [String],
+    ) -> [String: AgentModelCapabilities] {
+        catalogFacts(provider, credentials: credentials, models: models).capabilities
+    }
+
+    /// The tiers Apelin offers that the catalog lists for each of the
+    /// provider's models (only ChatGPT Codex's, today); a model with none is
+    /// left out.
+    static func serviceTiers(
+        _ provider: AgentProvider,
+        credentials: OAuthCredentials,
+    ) -> [String: [AgentServiceTier]] {
+        guard let catalog = catalogKey(provider, credentials: credentials) else { return [:] }
+        return Dictionary(uniqueKeysWithValues: ModelsCatalog.models(for: catalog).compactMap { model in
             let tiers = (model.compat?.serviceTiers ?? []).compactMap { AgentServiceTier(rawValue: $0.rawValue) }
             return tiers.isEmpty ? nil : (model.id, tiers)
         })
     }
 
-    /// The models a browser or device-code sign-in lists. Read from the catalog's rows and never resolved:
-    /// resolving primes the token, and a refresh against this copy of the sign-in would spend the saved one.
-    static func signInListing(
-        _ provider: AgentProvider, credentials: OAuthCredentials,
-        roster: @Sendable (AgentProvider, OAuthCredentials) async -> [Model]? = liveRoster,
-    ) async -> AgentModelListResponse {
-        let live = await roster(provider, credentials)
-        let rows = live ?? catalogKey(provider, credentials: credentials).map { ModelsCatalog.models(for: $0) } ?? []
-        var listed: Set<String> = []
-        return AgentModelListResponse(
-            models: list(catalogModels: rows, credentials: credentials).filter { listed.insert($0).inserted },
-            limits: Dictionary(rows.map { ($0.id, AgentModelLimits.automatic(of: $0)) }) { first, _ in first },
-            reasoningEfforts: live.map(reasoningEfforts(of:)),
-        )
-    }
-
-    /// The account's own models where the gate lists them; nil where there is no such list or it cannot be read.
-    static func liveRoster(_ provider: AgentProvider, credentials: OAuthCredentials) async -> [Model]? {
-        let models: [Model]? = if let site = TraeSite.site(id: provider.storeID) {
-            try? await TraeModels.fetch(site: site, credentials: credentials)
-        } else if provider == .raccoon {
-            try? await RaccoonModels.fetch(credentials: credentials)
-        } else if let site = WorkBuddySite.site(id: provider.storeID) {
-            try? await WorkBuddyRoster.shared.fetch(site: site, credentials: credentials)
-        } else {
-            nil
-        }
-        return models?.isEmpty == false ? models : nil
-    }
-
-    static func automaticLimits(_ provider: AgentProvider, credentials: OAuthCredentials, models: [String]) async -> [String: AgentModelLimits] {
-        let manager = OAuthManager(source: DeliveredCredentialSource([provider.storeID: credentials]))
-        var limits: [String: AgentModelLimits] = [:]
-        for model in models where limits[model] == nil && !model.isEmpty && model.count <= 256 {
-            if let resolved = try? await ProviderRegistration.resolve(storeID: provider.storeID, manager: manager, modelOverride: model) {
-                limits[model] = AgentModelLimits.automatic(of: resolved.model)
-            }
-        }
-        return limits
-    }
-
     static func fetch(_ provider: AgentProvider, credentials: OAuthCredentials) async throws -> [String] {
-        guard usesAPIKey(provider, credentials: credentials), let request = modelRequest(provider, credentials: credentials) else { return list(provider, credentials: credentials) }
+        // Trae's roster and Raccoon's catalogue are the account's own, read
+        // from its gate; kwwk's bundled rows are a seed for when the gate
+        // does not answer. The token goes as it is stored; a session renews
+        // its own.
+        if let site = TraeSite.site(id: provider.storeID) {
+            let live = try? await TraeModels.fetch(site: site, credentials: credentials)
+            return live?.map(\.id) ?? list(provider, credentials: credentials)
+        }
+        if provider == .raccoon {
+            let live = try? await RaccoonModels.fetch(credentials: credentials)
+            return live?.map(\.id) ?? list(provider, credentials: credentials)
+        }
+        // WorkBuddy's plans answer their own model list, which is the one its
+        // picker shows: the bundled rows are magpie's written-in picks and
+        // miss the models the account's config adds. Both builds sign in in
+        // the browser, so this sits before the key check below. A config
+        // that cannot be read leaves the bundled rows in place rather than
+        // emptying the picker.
+        if let site = WorkBuddySite.site(id: provider.storeID) {
+            if let live = try? await WorkBuddyModels.fetch(site: site, credentials: credentials),
+               !live.isEmpty
+            {
+                // The levels are the same answer as the list: keeping them
+                // here saves `reasoningEfforts` a request of its own, and
+                // keeps the two from disagreeing.
+                // Keyed by id: a config that names one twice keeps the
+                // first, where `uniqueKeysWithValues` would trap.
+                var levels: [String: [AgentReasoningEffort]] = [:]
+                for listing in live where levels[listing.model.id] == nil {
+                    levels[listing.model.id] = supportedThinkingLevels(listing.model)
+                        .compactMap { AgentReasoningEffort(rawValue: $0.rawValue) }
+                }
+                WorkBuddyEffortCache.shared.store(levels, for: provider.storeID)
+                return live.map(\.model.id)
+            }
+            return list(provider, credentials: credentials)
+        }
+        guard usesAPIKey(provider, credentials: credentials),
+              let request = modelRequest(provider, credentials: credentials)
+        else { return list(provider, credentials: credentials) }
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard let response = response as? HTTPURLResponse, response.statusCode == 200, data.count <= 4 * 1024 * 1024,
+            guard let response = response as? HTTPURLResponse, response.statusCode == 200,
+                  data.count <= 4 * 1024 * 1024,
                   let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let models = (root["data"] ?? root["models"]) as? [[String: Any]] else { throw ApelinError(.unavailable, "The provider did not return a model list.") }
-            let ids = models.compactMap { ($0["id"] ?? $0["name"]) as? String }.map { $0.hasPrefix("models/") ? String($0.dropFirst(7)) : $0 }.filter { !$0.isEmpty && $0.count <= 256 }
+                  let models = (root["data"] ?? root["models"]) as? [[String: Any]]
+            else { throw ApelinError(.unavailable, "The provider did not return a model list.") }
+            let ids = models.compactMap { ($0["id"] ?? $0["name"]) as? String }
+                .map { $0.hasPrefix("models/") ? String($0.dropFirst(7)) : $0 }
+                .filter { !$0.isEmpty && $0.count <= 256 }
             return Array(Set(ids)).sorted()
         } catch is CancellationError { throw CancellationError() }
         catch { throw ApelinError(.unavailable, "Unable to fetch models. You can retry or add a model ID manually.") }
     }
 
     static func modelRequest(_ provider: AgentProvider, credentials: OAuthCredentials) -> URLRequest? {
-        // Fireworks Nexus serves its bundled catalog (auto + open models minus 403 -spot routers).
-        if provider == .fireworksNexus {
-            return nil
-        }
-        // OpenCode keys go only to opencode.ai regardless of any imported baseUrl.
+        // OpenCode lists a plan's models at `<root>/v1/models`. Its key goes
+        // to opencode.ai alone, as kwwk's routes send it, whatever address an
+        // imported credential names.
         if let plan = OpenCodePlan.plan(id: provider.storeID) {
             guard let url = URL(string: plan.rootURL + "/v1/models") else { return nil }
             var request = URLRequest(url: url, timeoutInterval: 15)
@@ -149,19 +227,17 @@ enum ProviderModels {
         } else {
             nil
         }
-        let defaultURL = provider.keyFields.first { $0.field == .baseURL }?.defaultValue ?? (provider == .openRouter ? "https://openrouter.ai/api/v1" : nil)
+        let defaultURL = provider.keyFields.first { $0.field == .baseURL }?.defaultValue
+            ?? (provider == .openRouter ? "https://openrouter.ai/api/v1" : nil)
         guard let base = configured ?? defaultURL, var url = URLComponents(string: base) else { return nil }
         if url.host?.lowercased() == "api.deepseek.com" {
             url.path = "/models"
         } else if provider == .anthropic {
             let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            url.path = ("/" + path + (path.hasSuffix("v1") ? "/models" : "/v1/models")).replacingOccurrences(of: "//", with: "/")
-        } else if [.openAI, .openAICompatible, .openRouter, .deepSeek].contains(provider.kind) {
-            var segments = url.path.split(separator: "/")
-            if provider.kind == .openAICompatible, segments.last == "responses" {
-                segments.removeLast()
-            }
-            let path = segments.joined(separator: "/")
+            url.path = "/" + path + (path.hasSuffix("v1") ? "/models" : "/v1/models")
+            url.path = url.path.replacingOccurrences(of: "//", with: "/")
+        } else if provider == .openAI || provider == .openAICompatible || provider == .openRouter || provider == .deepSeek {
+            let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             url.path = "/" + (path.isEmpty ? "v1" : path) + "/models"
         } else if provider == .google {
             url.path = "/v1beta/models"

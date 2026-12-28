@@ -1,14 +1,13 @@
 import UIKit
 
-/// Plain selectable text sheet for a compaction summary or conversation instructions.
+/// The summary a compaction left, which the conversation goes on from, as
+/// plain selectable text in a sheet.
 final class ChatCompactionController: UIViewController {
     private let summary: String
-    private let pageTitle: String?
     private let textView = UITextView()
 
-    init(summary: String, title: String? = nil) {
+    init(summary: String) {
         self.summary = summary
-        pageTitle = title
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -19,7 +18,7 @@ final class ChatCompactionController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = pageTitle ?? String(localized: "Summary")
+        title = String(localized: "Summary")
         view.backgroundColor = .pageBackground
         textView.backgroundColor = .clear
         textView.isEditable = false

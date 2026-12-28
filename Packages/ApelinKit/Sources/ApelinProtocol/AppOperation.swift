@@ -1,31 +1,183 @@
-/// Closed set of wire operations between the app, session host, and workers.
+/// The wire between the app and apelind: a closed list of operations, every
+/// one of them data, and none of them `exec(path, argv)`.
+///
+/// Adding an operation touches, together: a case here (and in `domain` and
+/// `requestType`), its request/response types and `ApelinService` method in
+/// `Operations/<Domain>.swift`, its case in apelind's
+/// `Apelind/Dispatch/<Domain>Handler.swift`, and the list in `AGENTS.md` ▸
+/// Decisions. `CallerPolicy` in the session host says whether a worker may
+/// call it too.
 public enum AppOperation: String, Codable, CaseIterable, Sendable {
     case hello
-    case toolchainStatus, toolchainCatalog, toolchainSetup, toolchainRemove, toolchainSelfTest, toolchainSetDefault
-    case sdkList, sdkImport, sdkRemove
-    case environmentAttach, environmentCancel
-    case extensionList, projectCreate, projectCheck, projectRename, projectDelete
-    case buildStart, buildAttach, buildCancel
-    case installPackage, removePackage, installationList, respring, approvalDigestState
-    case fileRead, archiveExtract, protectedEditOpen, protectedEditCommit
-    case ptyOpen, ptyAttach, ptyResize, ptyClose
-    case logStream, crashList, crashOpen, crashSymbolicate
-    case confirmLoaded, confirmLoadedAttach, confirmLoadedCancel, captureScreen, readUITree, uiAction
-    case devicePasscodeState, devicePasscodeSave, devicePasscodeRemove
-    case agentOpen, agentPrompt, agentSteer, agentAbort, agentCompact, agentApprove, agentUpdatePolicy, agentAttach, agentList, agentClose
-    case agentRunCode, agentCredentialImport, agentAccountList, agentSkillList, agentAPIConfiguration
-    case agentModelList, agentModelActivate, agentSignIn, agentSignInRespond, agentSignInCancel, agentSignOut
-    case toolHostOpen, toolHostClose, toolHostCall
-    case gitStatus, gitDiff, gitStage, gitUnstage, gitCommit, gitInit, gitClone, gitCloneInto, gitFetch, gitPull, gitPush
-    case gitSettings, gitAuthorSet, gitCredentialSet, gitCredentialRemove, gitRepositoryCreate, gitRepositoryFork
-    case gitIssueCreate, gitIssueComment, gitWorkflowList, gitWorkflowRun, gitWorkflowRunList, gitSquash
-    case gitRemoteList, gitRemoteSet, gitRemoteRemove, gitResetPreview, gitResetToRemote
-    case gitBranchList, gitBranchSwitch
-    case distributionRepositoryList, distributionRepositoryCreate, distributionRepositoryLink
-    case distributionRepositoryUnlink, distributionPublish, distributionRelease
-    case feedbackSend, feedbackRead, feedbackEdit, feedbackStarState, feedbackStar
-    case transferExport, transferInspect, transferImport
 
+    case toolchainStatus
+    case toolchainCatalog
+    case toolchainSetup
+    case toolchainRemove
+    case toolchainSelfTest
+    case toolchainSetDefault
+
+    case sdkList
+    case sdkImport
+    case sdkRemove
+
+    case environmentAttach
+    case environmentCancel
+
+    case extensionList
+    case projectCreate
+    case projectCheck
+    case projectRename
+    case projectDelete
+
+    case buildStart
+    case buildAttach
+    case buildCancel
+
+    case installPackage
+    case removePackage
+    case installationList
+    /// Settings ▸ Apps: the apps under the bootstrap's `Applications`.
+    case applicationList
+    case applicationRemove
+    case respring
+    case approvalDigestState
+
+    case fileRead
+    case protectedEditOpen
+    case protectedEditCommit
+
+    case ptyOpen
+    case ptyAttach
+    case ptyResize
+    case ptyClose
+
+    case logStream
+    case crashList
+    case crashOpen
+    case crashSymbolicate
+
+    case confirmLoaded
+    case confirmLoadedAttach
+    case captureScreen
+    case readUITree
+    case uiAction
+
+    case agentOpen
+    case agentDelegation
+    case agentPrompt
+    case agentGenerateImage
+    case agentSteer
+    case agentAbort
+    case agentCompact
+    /// The model the next message will use, applied to a session that is
+    /// already open, so the total the ring draws is the new model's at once.
+    case agentConfigure
+    case agentQueue
+    case agentApprove
+    case agentAttach
+    case agentList
+    case agentClose
+    case agentRunCode
+    case agentCredentialImport
+    case agentAccountList
+    case agentSkillList
+    /// Rewrites a composer draft: one turn of the chosen model, with no
+    /// session and no tools, asked to improve the text and answer with it.
+    case agentRewritePrompt
+    /// A connectivity probe: exactly one user `Hi`, no session history or tools.
+    case agentModelTest
+    case agentAPIConfiguration
+    case agentModelList
+    case agentModelActivate
+    case agentSignIn
+    case agentSignInRespond
+    case agentSignInCancel
+    case agentSignOut
+    /// The reader's changes to a conversation's history (`AgentHistory`).
+    case agentRewind
+    case agentEditMessage
+    case agentDeleteReply
+    case agentFork
+
+    case toolHostOpen
+    case toolHostClose
+    case toolHostCall
+
+    case gitStatus
+    case gitDiff
+    case gitStage
+    case gitUnstage
+    case gitCommit
+    case gitInit
+    case gitClone
+    case gitCloneInto
+    case gitFetch
+    case gitPull
+    case gitPush
+    case gitSettings
+    case gitAuthorSet
+    case gitCredentialSet
+    case gitCredentialRemove
+    case gitRepositoryCreate
+    case gitIssueCreate
+    case gitSquash
+    case gitRemoteList
+    case gitRemoteSet
+    case gitRemoteRemove
+    case gitResetPreview
+    case gitResetToRemote
+    case gitBranches
+    case gitBranchCreate
+    case gitBranchCheckout
+    case gitBranchDelete
+    case gitBranchRename
+    case gitMerge
+    case gitMergeAbort
+    case gitTagCreate
+    case gitTagDelete
+    case gitLog
+    case gitCommitDetail
+    case gitCommitFileDiff
+    case gitFileVersions
+    case gitRestore
+    case gitDeletePaths
+    case gitIgnoreAppend
+    case gitReset
+    case gitStashList
+    case gitStashSave
+    case gitStashApply
+    case gitStashDrop
+    case gitStashClear
+    /// The work tree before a message's run, saved and put back
+    /// (`GitCheckpoint`).
+    case gitCheckpointSave
+    case gitCheckpointRestore
+
+    case distributionRepositoryList
+    case distributionRepositoryCreate
+    case distributionRepositoryLink
+    case distributionRepositoryUnlink
+    case distributionPublish
+    /// Settings ▸ Plugins: the WeChat ClawBot channel — signing in with a
+    /// code to scan, the project its conversations run in, and whether it is
+    /// on. Served by the session host, which holds the sign-in and the poll.
+    case channelStatus
+    case channelSignIn
+    case channelVerifyCode
+    case channelConfigure
+    case channelSignOut
+    case feedbackSend
+    case feedbackRead
+    case feedbackEdit
+    case feedbackStarState
+    case feedbackStar
+    case transferExport
+    case transferInspect
+    case transferImport
+
+    /// Which `Operations/<Domain>.swift` and `Dispatch/<Domain>Handler.swift`
+    /// own the operation.
     public var domain: OperationDomain {
         switch self {
         case .hello: .hello
@@ -34,28 +186,41 @@ public enum AppOperation: String, Codable, CaseIterable, Sendable {
         case .environmentAttach, .environmentCancel: .environment
         case .extensionList, .projectCreate, .projectCheck, .projectRename, .projectDelete: .project
         case .buildStart, .buildAttach, .buildCancel: .build
-        case .installPackage, .removePackage, .installationList, .respring, .approvalDigestState: .install
-        case .fileRead, .archiveExtract, .protectedEditOpen, .protectedEditCommit: .files
+        case .installPackage, .removePackage, .installationList, .applicationList, .applicationRemove,
+             .respring, .approvalDigestState: .install
+        case .fileRead, .protectedEditOpen, .protectedEditCommit: .files
         case .ptyOpen, .ptyAttach, .ptyResize, .ptyClose: .terminal
         case .logStream, .crashList, .crashOpen, .crashSymbolicate: .logs
-        case .confirmLoaded, .confirmLoadedAttach, .confirmLoadedCancel, .captureScreen, .readUITree, .uiAction,
-             .devicePasscodeState, .devicePasscodeSave, .devicePasscodeRemove: .diagnostics
-        case .agentOpen, .agentPrompt, .agentSteer, .agentAbort, .agentCompact, .agentApprove, .agentUpdatePolicy, .agentAttach, .agentList,
-             .agentClose, .agentRunCode, .agentCredentialImport, .agentAccountList, .agentSkillList, .agentAPIConfiguration,
-             .agentModelList, .agentModelActivate, .agentSignIn, .agentSignInRespond, .agentSignInCancel, .agentSignOut: .agent
+        case .confirmLoaded, .confirmLoadedAttach, .captureScreen, .readUITree, .uiAction: .diagnostics
+        case .agentDelegation, .agentOpen, .agentPrompt, .agentGenerateImage, .agentSteer, .agentAbort, .agentCompact, .agentConfigure, .agentQueue, .agentApprove, .agentAttach, .agentList,
+             .agentClose, .agentRunCode, .agentCredentialImport, .agentAccountList, .agentSkillList,
+             .agentRewritePrompt, .agentModelTest,
+             .agentAPIConfiguration, .agentModelList,
+             .agentModelActivate, .agentSignIn, .agentSignInRespond, .agentSignInCancel, .agentSignOut,
+             .agentRewind, .agentEditMessage, .agentDeleteReply, .agentFork:
+            .agent
         case .toolHostOpen, .toolHostClose, .toolHostCall: .toolHost
         case .gitStatus, .gitDiff, .gitStage, .gitUnstage, .gitCommit, .gitInit, .gitClone, .gitCloneInto, .gitFetch,
-             .gitPull, .gitPush, .gitSettings, .gitAuthorSet, .gitCredentialSet, .gitCredentialRemove, .gitRepositoryCreate,
-             .gitRepositoryFork, .gitIssueCreate, .gitIssueComment, .gitWorkflowList, .gitWorkflowRun, .gitWorkflowRunList,
-             .gitSquash, .gitRemoteList, .gitRemoteSet, .gitRemoteRemove, .gitResetPreview, .gitResetToRemote,
-             .gitBranchList, .gitBranchSwitch: .git
+             .gitPull,
+             .gitPush, .gitSettings, .gitAuthorSet, .gitCredentialSet, .gitCredentialRemove, .gitRepositoryCreate,
+             .gitIssueCreate, .gitSquash, .gitRemoteList, .gitRemoteSet, .gitRemoteRemove, .gitResetPreview,
+             .gitResetToRemote, .gitBranches, .gitBranchCreate, .gitBranchCheckout, .gitBranchDelete,
+             .gitBranchRename, .gitMerge, .gitMergeAbort, .gitTagCreate, .gitTagDelete, .gitLog,
+             .gitCommitDetail, .gitCommitFileDiff, .gitFileVersions, .gitRestore, .gitDeletePaths,
+             .gitIgnoreAppend, .gitReset, .gitStashList, .gitStashSave, .gitStashApply, .gitStashDrop,
+             .gitStashClear, .gitCheckpointSave, .gitCheckpointRestore:
+            .git
         case .transferExport, .transferInspect, .transferImport: .transfer
         case .distributionRepositoryList, .distributionRepositoryCreate, .distributionRepositoryLink,
-             .distributionRepositoryUnlink, .distributionPublish, .distributionRelease, .feedbackSend, .feedbackRead,
-             .feedbackEdit, .feedbackStarState, .feedbackStar: .distribution
+             .distributionRepositoryUnlink, .distributionPublish, .feedbackSend, .feedbackRead, .feedbackEdit,
+             .feedbackStarState, .feedbackStar:
+            .distribution
+        case .channelStatus, .channelSignIn, .channelVerifyCode, .channelConfigure, .channelSignOut:
+            .channel
         }
     }
 
+    /// The request type the payload decodes as. Its `Response` is the reply.
     public var requestType: any OperationRequest.Type {
         switch self {
         case .hello: HelloRequest.self
@@ -81,10 +246,11 @@ public enum AppOperation: String, Codable, CaseIterable, Sendable {
         case .installPackage: InstallPackageRequest.self
         case .removePackage: RemovePackageRequest.self
         case .installationList: InstallationListRequest.self
+        case .applicationList: ApplicationListRequest.self
+        case .applicationRemove: ApplicationRemoveRequest.self
         case .respring: RespringRequest.self
         case .approvalDigestState: ApprovalDigestStateRequest.self
         case .fileRead: FileReadRequest.self
-        case .archiveExtract: ArchiveExtractRequest.self
         case .protectedEditOpen: ProtectedEditOpenRequest.self
         case .protectedEditCommit: ProtectedEditCommitRequest.self
         case .ptyOpen: PtyOpenRequest.self
@@ -97,20 +263,19 @@ public enum AppOperation: String, Codable, CaseIterable, Sendable {
         case .crashSymbolicate: CrashSymbolicateRequest.self
         case .confirmLoaded: ConfirmLoadedRequest.self
         case .confirmLoadedAttach: ConfirmLoadedAttachRequest.self
-        case .confirmLoadedCancel: ConfirmLoadedCancelRequest.self
         case .captureScreen: CaptureScreenRequest.self
         case .readUITree: ReadUITreeRequest.self
         case .uiAction: UIActionRequest.self
-        case .devicePasscodeState: DevicePasscodeStateRequest.self
-        case .devicePasscodeSave: DevicePasscodeSaveRequest.self
-        case .devicePasscodeRemove: DevicePasscodeRemoveRequest.self
+        case .agentDelegation: AgentDelegationRequest.self
         case .agentOpen: AgentOpenRequest.self
         case .agentPrompt: AgentPromptRequest.self
+        case .agentGenerateImage: AgentGenerateImageRequest.self
         case .agentSteer: AgentSteerRequest.self
         case .agentAbort: AgentAbortRequest.self
         case .agentCompact: AgentCompactRequest.self
+        case .agentQueue: AgentQueueRequest.self
+        case .agentConfigure: AgentConfigureRequest.self
         case .agentApprove: AgentApproveRequest.self
-        case .agentUpdatePolicy: AgentUpdatePolicyRequest.self
         case .agentAttach: AgentAttachRequest.self
         case .agentList: AgentListRequest.self
         case .agentClose: AgentCloseRequest.self
@@ -118,6 +283,8 @@ public enum AppOperation: String, Codable, CaseIterable, Sendable {
         case .agentCredentialImport: AgentCredentialImportRequest.self
         case .agentAccountList: AgentAccountListRequest.self
         case .agentSkillList: AgentSkillListRequest.self
+        case .agentRewritePrompt: AgentRewritePromptRequest.self
+        case .agentModelTest: AgentModelTestRequest.self
         case .agentAPIConfiguration: AgentAPIConfigurationRequest.self
         case .agentModelList: AgentModelListRequest.self
         case .agentModelActivate: AgentModelActivateRequest.self
@@ -125,6 +292,10 @@ public enum AppOperation: String, Codable, CaseIterable, Sendable {
         case .agentSignInRespond: AgentSignInRespondRequest.self
         case .agentSignInCancel: AgentSignInCancelRequest.self
         case .agentSignOut: AgentSignOutRequest.self
+        case .agentRewind: AgentRewindRequest.self
+        case .agentEditMessage: AgentEditMessageRequest.self
+        case .agentDeleteReply: AgentDeleteReplyRequest.self
+        case .agentFork: AgentForkRequest.self
         case .toolHostOpen: ToolHostOpenRequest.self
         case .toolHostClose: ToolHostCloseRequest.self
         case .toolHostCall: ToolHostCallRequest.self
@@ -144,26 +315,42 @@ public enum AppOperation: String, Codable, CaseIterable, Sendable {
         case .gitCredentialSet: GitCredentialSetRequest.self
         case .gitCredentialRemove: GitCredentialRemoveRequest.self
         case .gitRepositoryCreate: GitRepositoryCreateRequest.self
-        case .gitRepositoryFork: GitRepositoryForkRequest.self
         case .gitIssueCreate: GitIssueCreateRequest.self
-        case .gitIssueComment: GitIssueCommentRequest.self
-        case .gitWorkflowList: GitWorkflowListRequest.self
-        case .gitWorkflowRun: GitWorkflowRunRequest.self
-        case .gitWorkflowRunList: GitWorkflowRunListRequest.self
         case .gitSquash: GitSquashRequest.self
         case .gitRemoteList: GitRemoteListRequest.self
         case .gitRemoteSet: GitRemoteSetRequest.self
         case .gitRemoteRemove: GitRemoteRemoveRequest.self
         case .gitResetPreview: GitResetPreviewRequest.self
         case .gitResetToRemote: GitResetToRemoteRequest.self
-        case .gitBranchList: GitBranchListRequest.self
-        case .gitBranchSwitch: GitBranchSwitchRequest.self
+        case .gitBranches: GitBranchesRequest.self
+        case .gitBranchCreate: GitBranchCreateRequest.self
+        case .gitBranchCheckout: GitBranchCheckoutRequest.self
+        case .gitBranchDelete: GitBranchDeleteRequest.self
+        case .gitBranchRename: GitBranchRenameRequest.self
+        case .gitMerge: GitMergeRequest.self
+        case .gitMergeAbort: GitMergeAbortRequest.self
+        case .gitTagCreate: GitTagCreateRequest.self
+        case .gitTagDelete: GitTagDeleteRequest.self
+        case .gitLog: GitLogRequest.self
+        case .gitCommitDetail: GitCommitDetailRequest.self
+        case .gitCommitFileDiff: GitCommitFileDiffRequest.self
+        case .gitFileVersions: GitFileVersionsRequest.self
+        case .gitRestore: GitRestoreRequest.self
+        case .gitDeletePaths: GitDeletePathsRequest.self
+        case .gitIgnoreAppend: GitIgnoreAppendRequest.self
+        case .gitReset: GitResetRequest.self
+        case .gitStashList: GitStashListRequest.self
+        case .gitStashSave: GitStashSaveRequest.self
+        case .gitStashApply: GitStashApplyRequest.self
+        case .gitStashDrop: GitStashDropRequest.self
+        case .gitStashClear: GitStashClearRequest.self
+        case .gitCheckpointSave: GitCheckpointSaveRequest.self
+        case .gitCheckpointRestore: GitCheckpointRestoreRequest.self
         case .distributionRepositoryList: DistributionRepositoryListRequest.self
         case .distributionRepositoryCreate: DistributionRepositoryCreateRequest.self
         case .distributionRepositoryLink: DistributionRepositoryLinkRequest.self
         case .distributionRepositoryUnlink: DistributionRepositoryUnlinkRequest.self
         case .distributionPublish: DistributionPublishRequest.self
-        case .distributionRelease: DistributionReleaseRequest.self
         case .feedbackSend: FeedbackSendRequest.self
         case .feedbackRead: FeedbackReadRequest.self
         case .feedbackEdit: FeedbackEditRequest.self
@@ -172,24 +359,51 @@ public enum AppOperation: String, Codable, CaseIterable, Sendable {
         case .transferExport: TransferExportRequest.self
         case .transferInspect: TransferInspectRequest.self
         case .transferImport: TransferImportRequest.self
+        case .channelStatus: ChannelStatusRequest.self
+        case .channelSignIn: ChannelSignInRequest.self
+        case .channelVerifyCode: ChannelVerifyCodeRequest.self
+        case .channelConfigure: ChannelConfigureRequest.self
+        case .channelSignOut: ChannelSignOutRequest.self
         }
     }
 }
 
+/// One per `Operations/<Domain>.swift` and `Apelind/Dispatch/<Domain>Handler.swift`.
 public enum OperationDomain: String, Codable, CaseIterable, Sendable {
-    case hello, toolchain, sdk, environment, project, build, install, files
-    case terminal, logs, diagnostics, agent, toolHost, git, transfer, distribution
+    case hello
+    case toolchain
+    case sdk
+    case environment
+    case project
+    case build
+    case install
+    case files
+    case terminal
+    case logs
+    case diagnostics
+    case agent
+    case toolHost
+    case git
+    case transfer
+    case distribution
+    case channel
 }
 
+/// A request on the wire. Each operation has exactly one request type, and
+/// the type names the operation, so a request cannot be sent as another.
 public protocol OperationRequest: Codable, Sendable {
     associatedtype Response: Codable & Sendable
     static var operation: AppOperation { get }
 }
 
+/// The reply of an operation that answers nothing but success.
 public struct Acknowledged: Codable, Sendable, Equatable {
     public init() {}
 }
 
+/// A file descriptor passed beside the JSON payload. The JSON carries the
+/// index into the message's descriptor list; the integer itself means nothing
+/// in another process.
 public struct DescriptorSlot: Codable, Sendable, Equatable {
     public var index: Int
     public init(index: Int) {

@@ -1,15 +1,21 @@
 import enum ApelinCore.CanonicalPath
-import struct ApelinCore.DataFolder
-import struct ApelinProject.ExtensionCatalog
-import enum ApelinProtocol.AgentToolName
 import Foundation
 
-enum PathPolicyError: Error, Equatable, LocalizedError {
-    case invalidProjectName(String), embeddedNUL, emptyPath, rootUnavailable(String)
-    case outsideRoot(String), symlinkRefused(String), notFound(String), notAFile(String)
-    case notADirectory(String), alreadyExists(String), gitDirectory(String), io(String)
+public enum PathPolicyError: Error, Equatable, LocalizedError {
+    case invalidProjectName(String)
+    case embeddedNUL
+    case emptyPath
+    case rootUnavailable(String)
+    case outsideRoot(String)
+    case symlinkRefused(String)
+    case notFound(String)
+    case notAFile(String)
+    case notADirectory(String)
+    case alreadyExists(String)
+    case gitDirectory(String)
+    case io(String)
 
-    var errorDescription: String? {
+    public var errorDescription: String? {
         switch self {
         case let .invalidProjectName(name): "'\(name)' is not a valid project name"
         case .embeddedNUL: "path contains a NUL byte"
@@ -21,21 +27,30 @@ enum PathPolicyError: Error, Equatable, LocalizedError {
         case let .notAFile(path): "\(path) is not a regular file"
         case let .notADirectory(path): "\(path) is not a directory"
         case let .alreadyExists(path): "\(path) already exists"
-        case let .gitDirectory(path): "\(path) is in a git directory; the file tools do not write there, the git operations do"
+        case let .gitDirectory(path):
+            "\(path) is in a git directory; the file tools do not write there, the git operations do"
         case let .io(message): message
         }
     }
 }
 
-/// Directory that file operations may not leave (`realpath(3)` + component prefix check).
-/// Writes never follow a final symlink, re-check parent before commit, and refuse git directories.
-struct ScopedRoot: Sendable, Hashable {
-    let path: String
+/// A directory that file operations may not leave.
+///
+/// Every decision is made on canonical paths: `realpath(3)` first, then a
+/// component-wise prefix comparison against the root's own realpath. A NUL
+/// is rejected before anything else. Writes never follow a symbolic link in
+/// the final component, and the parent is re-checked immediately before the
+/// file is created. Nothing is written in a repository's git directory.
+public struct ScopedRoot: Sendable, Hashable {
+    /// The root's realpath.
+    public let path: String
     let components: [String]
-    /// Test hook invoked once per `.git` walk (`GitDirectoryGuard.swift`); excluded from identity.
+    /// Called once for each walk of the project for `.git` files
+    /// (`GitDirectoryGuard.swift`), so a test can hold a write to one; nil
+    /// in the worker. Not part of the root's identity.
     var onGitWalk: (@Sendable () -> Void)?
 
-    init(_ url: URL) throws {
+    public init(_ url: URL) throws {
         let raw = url.path
         guard !CanonicalPath.containsNUL(raw) else { throw PathPolicyError.embeddedNUL }
         guard let real = CanonicalPath.resolve(raw) else { throw PathPolicyError.rootUnavailable(raw) }
@@ -47,109 +62,162 @@ struct ScopedRoot: Sendable, Hashable {
         components = Self.split(real)
     }
 
-    func resolveExisting(_ relative: String) throws -> String {
+    // MARK: - Resolution
+
+    /// The canonical path of an existing item inside the root. `relative` may
+    /// also be an absolute path, which must then resolve inside the root.
+    public func resolveExisting(_ relative: String) throws -> String {
         let joined = try join(relative)
         guard let real = CanonicalPath.resolve(joined) else { throw PathPolicyError.notFound(relative) }
         guard contains(real) else { throw PathPolicyError.outsideRoot(relative) }
         return real
     }
 
-    /// Resolves a write target, rejecting symlinks, directories, escaping paths, and git directories.
-    /// Pass `findingGitPointers: false` for gate checks so `commit` owns the single project walk.
-    func resolveForWrite(_ relative: String, findingGitPointers: Bool = true) throws -> WriteTarget {
-        let parts = try Self.split(join(relative))
+    /// The path a new or replaced file will have, with every existing
+    /// ancestor canonicalised and checked, and the missing remainder made of
+    /// plain components only. Refuses a final component that is a symbolic
+    /// link or a directory, and a path in a git directory.
+    public func resolveForWrite(_ relative: String) throws -> WriteTarget {
+        try resolveForWrite(relative, findingGitPointers: true)
+    }
+
+    /// As `resolveForWrite(_:)`; without `findingGitPointers` the project
+    /// is not walked for `.git` files elsewhere (`GitDirectoryGuard.swift`),
+    /// and `commit` walks it instead.
+    func resolveForWrite(_ relative: String, findingGitPointers: Bool) throws -> WriteTarget {
+        let joined = try join(relative)
+        let parts = Self.split(joined)
         guard !parts.isEmpty else { throw PathPolicyError.emptyPath }
 
-        // Longest existing prefix via lstat (so a dangling symlink still counts as existing).
+        // Longest existing prefix (lstat, so a dangling link still counts as
+        // existing and is then canonicalised — or refused — below).
         var existingCount = 0
         for count in stride(from: parts.count, through: 0, by: -1) {
+            let candidate = "/" + parts.prefix(count).joined(separator: "/")
             var info = stat()
-            if lstat("/" + parts.prefix(count).joined(separator: "/"), &info) == 0 {
+            if lstat(candidate, &info) == 0 {
                 existingCount = count; break
             }
         }
         let existingPrefix = "/" + parts.prefix(existingCount).joined(separator: "/")
         let remainder = Array(parts.dropFirst(existingCount))
-        guard !remainder.contains(where: { $0 == "." || $0 == ".." }) else { throw PathPolicyError.outsideRoot(relative) }
+        for component in remainder where component == "." || component == ".." {
+            throw PathPolicyError.outsideRoot(relative)
+        }
 
-        let parent: String
-        let missing: [String]
-        let fileName: String
-        let final: String
-        let exists: Bool
         if remainder.isEmpty {
+            // The target itself exists.
             var info = stat()
             guard lstat(existingPrefix, &info) == 0 else { throw PathPolicyError.notFound(relative) }
-            let kind = info.st_mode & S_IFMT
-            guard kind != S_IFLNK else { throw PathPolicyError.symlinkRefused(relative) }
-            guard kind == S_IFREG else { throw PathPolicyError.notAFile(relative) }
-            let parentPath = (existingPrefix as NSString).deletingLastPathComponent
-            guard let realParent = CanonicalPath.resolve(parentPath), contains(realParent) else { throw PathPolicyError.outsideRoot(relative) }
-            fileName = (existingPrefix as NSString).lastPathComponent
-            final = (realParent as NSString).appendingPathComponent(fileName)
+            if (info.st_mode & S_IFMT) == S_IFLNK {
+                throw PathPolicyError.symlinkRefused(relative)
+            }
+            guard (info.st_mode & S_IFMT) == S_IFREG else { throw PathPolicyError.notAFile(relative) }
+            let parent = (existingPrefix as NSString).deletingLastPathComponent
+            guard let realParent = CanonicalPath.resolve(parent), contains(realParent) else {
+                throw PathPolicyError.outsideRoot(relative)
+            }
+            let final = (realParent as NSString).appendingPathComponent((existingPrefix as NSString).lastPathComponent)
             guard contains(final) else { throw PathPolicyError.outsideRoot(relative) }
-            parent = realParent; missing = []; exists = true
-        } else {
-            guard let realExisting = CanonicalPath.resolve(existingPrefix), contains(realExisting) else { throw PathPolicyError.outsideRoot(relative) }
-            var info = stat()
-            guard stat(realExisting, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { throw PathPolicyError.notADirectory(existingPrefix) }
-            parent = realExisting; missing = Array(remainder.dropLast()); fileName = remainder.last!
-            final = ([realExisting] + remainder).joined(separator: "/"); exists = false
+            try refuseGitPath(final, requested: relative)
+            return try WriteTarget(
+                root: self,
+                parent: realParent,
+                missingDirectories: [],
+                fileName: (final as NSString).lastPathComponent,
+                exists: true,
+                gitPointers: findingGitPointers ? gitPointers(refusing: final, requested: relative) : nil,
+            )
         }
+
+        guard let realExisting = CanonicalPath.resolve(existingPrefix), contains(realExisting) else {
+            throw PathPolicyError.outsideRoot(relative)
+        }
+        var info = stat()
+        guard stat(realExisting, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
+            throw PathPolicyError.notADirectory(existingPrefix)
+        }
+        let final = ([realExisting] + remainder).joined(separator: "/")
         try refuseGitPath(final, requested: relative)
-        let pointers = findingGitPointers ? try gitPointers(refusing: final, requested: relative) : nil
-        return WriteTarget(root: self, parent: parent, missingDirectories: missing, fileName: fileName, exists: exists, gitPointers: pointers)
+        return try WriteTarget(
+            root: self,
+            parent: realExisting,
+            missingDirectories: Array(remainder.dropLast()),
+            fileName: remainder.last!,
+            exists: false,
+            gitPointers: findingGitPointers ? gitPointers(refusing: final, requested: relative) : nil,
+        )
     }
 
-    static func == (lhs: ScopedRoot, rhs: ScopedRoot) -> Bool {
+    public static func == (lhs: ScopedRoot, rhs: ScopedRoot) -> Bool {
         lhs.path == rhs.path
     }
 
-    func hash(into hasher: inout Hasher) {
+    public func hash(into hasher: inout Hasher) {
         hasher.combine(path)
     }
 
-    func contains(_ canonical: String) -> Bool {
+    /// `true` when `canonical` (already a realpath) is the root or below it.
+    public func contains(_ canonical: String) -> Bool {
         CanonicalPath.isCanonical(canonical, inside: path)
     }
 
-    static func split(_ path: String) -> [String] {
-        path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-    }
-
-    func relative(_ canonical: String) -> String {
+    /// `canonical` relative to the root, `"."` for the root itself.
+    public func relative(_ canonical: String) -> String {
+        let parts = Self.split(canonical)
         guard contains(canonical) else { return canonical }
-        let rest = Self.split(canonical).dropFirst(components.count)
+        let rest = parts.dropFirst(components.count)
         return rest.isEmpty ? "." : rest.joined(separator: "/")
     }
+
+    // MARK: - Helpers
 
     private func join(_ relative: String) throws -> String {
         guard !CanonicalPath.containsNUL(relative) else { throw PathPolicyError.embeddedNUL }
         let trimmed = relative.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return path }
-        guard !trimmed.hasPrefix("~") else { throw PathPolicyError.outsideRoot(relative) }
-        return trimmed.hasPrefix("/") ? trimmed : (path as NSString).appendingPathComponent(trimmed)
+        if trimmed.hasPrefix("/") {
+            return trimmed
+        }
+        if trimmed.hasPrefix("~") {
+            throw PathPolicyError.outsideRoot(relative)
+        }
+        return (path as NSString).appendingPathComponent(trimmed)
+    }
+
+    static func split(_ path: String) -> [String] {
+        path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
     }
 }
 
-/// Checked write destination; `commit` re-verifies parent/git paths, creates missing dirs without
-/// following symlinks, and atomically writes via a sibling temp file (`link` if exclusive, `rename` otherwise).
-struct WriteTarget: Sendable {
-    let root: ScopedRoot
-    let parent: String
-    let missingDirectories: [String]
-    let fileName: String
-    let exists: Bool
+/// A checked destination for a file write. `commit` re-checks the parent,
+/// makes the missing directories one level at a time without following a
+/// link, writes a temporary file beside the target and renames it into place.
+public struct WriteTarget: Sendable {
+    public let root: ScopedRoot
+    public let parent: String
+    public let missingDirectories: [String]
+    public let fileName: String
+    public let exists: Bool
+    /// The project walk `resolveForWrite` made, so `commit` does not walk
+    /// again; nil when it was resolved without one.
     let gitPointers: GitPointers?
 
-    var finalPath: String {
-        (missingDirectories + [fileName]).reduce(parent) { ($0 as NSString).appendingPathComponent($1) }
+    public var finalPath: String {
+        var path = parent
+        for directory in missingDirectories {
+            path = (path as NSString).appendingPathComponent(directory)
+        }
+        return (path as NSString).appendingPathComponent(fileName)
     }
 
-    func commit(_ data: Data, exclusive: Bool) throws {
+    /// Writes `data`. With `exclusive`, fails if the file appeared meanwhile.
+    public func commit(_ data: Data, exclusive: Bool) throws {
         guard let realParent = CanonicalPath.resolve(parent), realParent == parent, root.contains(realParent) else {
             throw PathPolicyError.outsideRoot(parent)
         }
+        // The path again here: a .git file may have appeared on it since the
+        // target was resolved. The walk's answer is the one resolution made.
         let requested = root.relative(finalPath)
         try root.refuseGitPath(finalPath, requested: requested)
         if let gitPointers {
@@ -157,12 +225,13 @@ struct WriteTarget: Sendable {
         } else {
             _ = try root.gitPointers(refusing: finalPath, requested: requested)
         }
-
         var directory = parent
         for component in missingDirectories {
             directory = (directory as NSString).appendingPathComponent(component)
             if mkdir(directory, 0o755) != 0, errno != EEXIST {
-                throw PathPolicyError.io("could not create \(root.relative(directory)): \(String(cString: strerror(errno)))")
+                throw PathPolicyError.io(
+                    "could not create \(root.relative(directory)): \(String(cString: strerror(errno)))",
+                )
             }
             var info = stat()
             guard lstat(directory, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
@@ -174,10 +243,13 @@ struct WriteTarget: Sendable {
         var mode: mode_t = 0o644
         var existing = stat()
         if lstat(target, &existing) == 0 {
-            guard !exclusive else { throw PathPolicyError.alreadyExists(root.relative(target)) }
-            let kind = existing.st_mode & S_IFMT
-            guard kind != S_IFLNK else { throw PathPolicyError.symlinkRefused(root.relative(target)) }
-            guard kind == S_IFREG else { throw PathPolicyError.notAFile(root.relative(target)) }
+            if exclusive {
+                throw PathPolicyError.alreadyExists(root.relative(target))
+            }
+            if (existing.st_mode & S_IFMT) == S_IFLNK {
+                throw PathPolicyError.symlinkRefused(root.relative(target))
+            }
+            guard (existing.st_mode & S_IFMT) == S_IFREG else { throw PathPolicyError.notAFile(root.relative(target)) }
             mode = existing.st_mode & 0o7777
         }
 
@@ -191,7 +263,9 @@ struct WriteTarget: Sendable {
             var offset = 0
             while offset < buffer.count {
                 let written = write(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
-                guard written > 0 else { ok = false; return }
+                if written <= 0 {
+                    ok = false; return
+                }
                 offset += written
             }
         }
@@ -199,61 +273,27 @@ struct WriteTarget: Sendable {
             fchmod(fd, mode)
         }
         close(fd)
-        guard ok else { unlink(temporary); throw PathPolicyError.io("could not write \(root.relative(target))") }
-
+        guard ok else {
+            unlink(temporary)
+            throw PathPolicyError.io("could not write \(root.relative(target))")
+        }
         if exclusive {
-            // link(2) fails with EEXIST if target appeared, keeping creation atomic and exclusive.
-            let linked = link(temporary, target), linkErrno = errno
+            // link(2) fails if the name exists, so creation stays exclusive.
+            let linked = link(temporary, target)
+            let linkErrno = errno
             unlink(temporary)
             if linked != 0 {
-                guard linkErrno != EEXIST else { throw PathPolicyError.alreadyExists(root.relative(target)) }
-                throw PathPolicyError.io("could not create \(root.relative(target)): \(String(cString: strerror(linkErrno)))")
+                if linkErrno == EEXIST {
+                    throw PathPolicyError.alreadyExists(root.relative(target))
+                }
+                throw PathPolicyError.io(
+                    "could not create \(root.relative(target)): \(String(cString: strerror(linkErrno)))",
+                )
             }
         } else if rename(temporary, target) != 0 {
             let reason = String(cString: strerror(errno))
             unlink(temporary)
             throw PathPolicyError.io("could not replace \(root.relative(target)): \(reason)")
         }
-    }
-}
-
-/// Absolute-path-only read roots outside the project (development extensions and registered SDKs).
-struct ReadOnlyRoots: Sendable {
-    static let tools: Set<AgentToolName> = [.fileRead, .fileList, .fileGrep, .fileFind]
-    static let none = ReadOnlyRoots(developmentExtensions: nil, sdks: nil)
-
-    let developmentExtensions: String?
-    let sdks: String?
-
-    private init(developmentExtensions: String?, sdks: String?) {
-        self.developmentExtensions = developmentExtensions; self.sdks = sdks
-    }
-
-    init(installRoot: String?, dataRoot: ApelinDataRoot) {
-        developmentExtensions = installRoot.map { ExtensionCatalog.directory(installRoot: $0).path }
-        sdks = DataFolder(root: dataRoot.url).sdks.path
-    }
-
-    func root(containing path: String) -> (root: ScopedRoot, shownAs: String)? {
-        let trimmed = path.trimmingCharacters(in: .whitespaces)
-        guard trimmed.hasPrefix("/"), let real = CanonicalPath.resolve(trimmed) else { return nil }
-        for folder in [developmentExtensions, sdks].compactMap(\.self) {
-            if let root = try? ScopedRoot(URL(fileURLWithPath: folder, isDirectory: true)), root.contains(real) {
-                return (root, folder)
-            }
-        }
-        return nil
-    }
-
-    var described: String? {
-        let named = [
-            developmentExtensions.map { "Apelin's development extensions (\($0))" },
-            sdks.map { "the registered SDKs (\($0))" },
-        ].compactMap(\.self)
-        return named.isEmpty ? nil : named.joined(separator: " or ")
-    }
-
-    var refusalNote: String? {
-        described.map { "the file tools also read, never write, an absolute path inside \($0)" }
     }
 }

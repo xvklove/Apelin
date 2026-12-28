@@ -1,123 +1,245 @@
 import ApelinProtocol
 import UIKit
 
+/// The row under the draft: what the run may do, which model answers it, how
+/// hard that model thinks, and how full the context is — all on the left, in
+/// reading order; the plus and the send on the right.
+///
+/// The left controls are icons rather than words, because the row is read at a
+/// glance between typing and sending: a mark says whose model it is faster than
+/// its name does, and the pill is the only one that needs a word.
 final class ComposerModelBar: ComposerSectionView {
-    let button = ComposerButton.block(title: String(localized: "Select Model"), image: UIImage(named: "ComposerModel"))
-    private let effortButton = ComposerButton.block(title: String(localized: "High"), image: UIImage(systemName: "brain"))
-    private let tierButton = ComposerButton.block(title: String(localized: "Standard"), image: UIImage(systemName: "bolt"))
-    let branchButton = ComposerButton.block(title: "", image: UIImage(systemName: "arrow.triangle.branch"))
-    private let stopButton = ComposerButton.block(title: String(localized: "Stop"), image: UIImage(systemName: "stop.fill"), tint: .systemRed, border: .systemRed.withAlphaComponent(0.5))
-    var onEffortChanged: ((AgentReasoningEffort) -> Void)?
-    var onTierChanged: ((AgentServiceTier?) -> Void)?
-    @objc private dynamic var cancelOutput: (() -> Void)?
-    private var titles: [UIButton: (text: String, width: ComposerBarWidths.Item)] = [:]
+    /// What this run may do, first on the row: it is the setting read before
+    /// a message is sent, and the others are read for it.
+    let modePill = ComposerModePill()
 
-    private var controls: [UIButton] {
-        [button, effortButton, tierButton, branchButton, stopButton]
-    }
+    /// The provider's own mark, tapped to choose a model. No name beside it:
+    /// the row's room belongs to the draft above.
+    let modelButton = ComposerIconButton(symbolName: "cpu", label: String(localized: "Select Model"))
 
-    @objc override dynamic func initializeViews() {
+    /// The reasoning effort, as a brain in the colour of the level it is set
+    /// to, tapped to change it. The level is drawn, never written: the row has
+    /// no room for a word, and the colour says which of the settings is on.
+    private let effortButton = ComposerIconButton(symbolName: "sparkles", label: String(localized: "Reasoning Effort"))
+
+    /// The speed the model answers at, for the ones that offer a faster tier
+    /// than standard: the letters say which, a tap changes it. Absent for a
+    /// model with one tier, as most have.
+    private let tierButton = ComposerIconButton(symbolName: "hare", label: String(localized: "Speed"))
+
+    /// How full the context is, tapped to open or fold the panel that says by
+    /// how much. The ring is the only control here whose state is a figure.
+    let usageButton = ContextUsageButton()
+
+    /// Attachments: the plus that opens the camera, photos, files and the web,
+    /// and closes them again.
+    let addButton = ComposerIconButton(symbolName: "plus", label: String(localized: "Add Attachment"))
+
+    /// The send, and the stop it becomes while a run is going.
+    let sendButton = ComposerIconButton(iconName: "ComposerSend", label: String(localized: "Send"))
+
+    /// The effort was tapped: the owner opens the sheet of levels the model
+    /// offers and writes the pick, which comes back through
+    /// `composerModelSelectionChanged`.
+    var onEffortTapped: (() -> Void)?
+    var onModeChanged: ((ComposerMode) -> Void)?
+    /// The speed was tapped: the same, for the tiers this model offers.
+    var onTierTapped: (() -> Void)?
+    /// The mark was tapped: the owner opens its model picker, which reads the
+    /// accounts live. This row only reports the tap.
+    var onModelTapped: (() -> Void)?
+    /// The ring was tapped: open the context panel, or fold it again.
+    var onContextTapped: (() -> Void)?
+    var onAddTapped: (() -> Void)?
+    var onSendTapped: (() -> Void)?
+    var onStopTapped: (() -> Void)?
+    /// The wand was tapped, with the draft as it stands: the owner asks for
+    /// the rewrite and reports back with `setRewriting`.
+    var onRewriteRequested: ((String) -> Void)?
+    /// The stop was tapped while a rewrite ran.
+    var onRewriteCancelled: (() -> Void)?
+
+    /// The run is going: with nothing typed the send becomes a stop.
+    private var sendIsStop = false
+
+    override func initializeViews() {
         super.initializeViews()
-        controls.forEach(addSubview)
-        [effortButton, tierButton, branchButton].forEach { $0.showsMenuAsPrimaryAction = true }
-        [effortButton, tierButton, branchButton, stopButton].forEach { setControl($0, visible: false) }
-        setTitle(String(localized: "Stop"), on: stopButton)
-        branchButton.accessibilityLabel = String(localized: "Branch")
-        stopButton.accessibilityLabel = String(localized: "Stop Generating")
-        stopButton.addAction(UIAction { [weak self] _ in self?.cancelOutput?() }, for: .touchUpInside)
-        setModelName(nil)
+
+        for control in [modePill, modelButton, effortButton, tierButton, usageButton, addButton, sendButton] {
+            addSubview(control)
+        }
+
+        modePill.onChange = { [weak self] mode in
+            self?.onModeChanged?(mode)
+            // The pill's own word changes with it, and the row's left side
+            // starts at the pill's width: relaid out at once, or the mark
+            // behind it stays where the old word left it.
+            self?.setNeedsLayout()
+        }
+        usageButton.tapAction = { [weak self] in self?.onContextTapped?() }
+        modelButton.tapAction = { [weak self] in self?.onModelTapped?() }
+        addButton.tapAction = { [weak self] in self?.onAddTapped?() }
+        sendButton.tapAction = { [weak self] in self?.tapSend() }
+        effortButton.tapAction = { [weak self] in self?.onEffortTapped?() }
+        tierButton.tapAction = { [weak self] in self?.onTierTapped?() }
+
+        // The disc is the reach and the mark is what is drawn on it: both
+        // follow the one measure, so a smaller row keeps them apart.
+        sendButton.iconInset = (ComposerMetrics.Send.diameter - ComposerMetrics.Send.iconSize) / 2
+        addButton.iconInset = sendButton.iconInset
+        sendButton.fillColor = ComposerPalette.inert
+        sendButton.iconView.tintColor = .secondaryLabel
+
+        // A brain's folds turn to mud at a row's size; a pair of sparks keeps
+        // its shape at any of them, and the colour says the level anyway.
+        effortButton.iconView.preferredSymbolConfiguration = UIImage.SymbolConfiguration(
+            pointSize: 23,
+            weight: .medium,
+        )
+
+        setEfforts([], selected: nil)
         setVisible(true)
     }
 
-    @objc dynamic func setModelName(_ name: String?) {
+    // MARK: - State
+
+    /// The mark of the model that will answer: whose model the name says it is,
+    /// and the provider's own where the name says nothing — its artwork, or a
+    /// plain symbol for a provider the bundle has none for.
+    func setModel(_ provider: AgentProvider?, model: String?) {
         updateControls { [self] in
-            setTitle(name ?? String(localized: "Select Model"), on: button)
-            button.accessibilityLabel = String(localized: "Select Model")
-            button.accessibilityValue = name
+            // A mark keeps the colours it was drawn with: as a template it
+            // would be one flat silhouette, and a black one in light mode. Only
+            // the fallback symbol follows the label's colour.
+            let mark = model.flatMap(ModelBrand.brand(for:))?.icon ?? provider?.icon
+            if let mark {
+                modelButton.iconView.image = mark.withRenderingMode(.alwaysOriginal)
+            } else {
+                modelButton.iconView.image = UIImage(systemName: "cpu")?.withRenderingMode(.alwaysTemplate)
+            }
+            modelButton.accessibilityLabel = String(localized: "Select Model")
+            modelButton.accessibilityValue = [provider?.displayName, model]
+                .compactMap { $0 }
+                .joined(separator: " · ")
         }
     }
 
-    @objc dynamic func setVisible(_ visible: Bool) {
+    /// The import panel takes this row's place, so the row hands over to it.
+    func setVisible(_ visible: Bool) {
         handOver(visible: visible)
         updateControls { [self] in
             isUserInteractionEnabled = visible
             accessibilityElementsHidden = !visible
-            preferredHeight = visible ? button.intrinsicContentSize.height : 0
+            heightPublisher.send(visible ? preferredHeight : 0)
         }
     }
 
     func setEfforts(_ efforts: [AgentReasoningEffort], selected: AgentReasoningEffort?) {
-        setMenu(on: effortButton, label: String(localized: "Reasoning Effort"), options: efforts, selected: selected ?? .high, title: Self.title(for:)) { [weak self] effort in
-            self?.setEfforts(efforts, selected: effort)
-            self?.onEffortChanged?(effort)
+        updateControls { [self] in
+            let shown = !efforts.isEmpty
+            effortButton.alpha = shown ? 1 : 0
+            effortButton.isUserInteractionEnabled = shown
+            effortButton.accessibilityElementsHidden = !shown
+            // The colour is the level; the spoken value is the word for it.
+            effortButton.iconView.tintColor = ComposerPalette.effort(selected ?? .high)
+            effortButton.accessibilityValue = Self.title(for: selected ?? .high)
         }
     }
 
+    /// The tiers the model offers: none of them is the standard one, so an
+    /// empty list hides the control.
     func setTiers(_ tiers: [AgentServiceTier], selected: AgentServiceTier?) {
-        setMenu(on: tierButton, label: String(localized: "Speed"), options: tiers.isEmpty ? [] : [nil] + tiers, selected: selected, title: Self.title(for:)) { [weak self] tier in
-            self?.setTiers(tiers, selected: tier)
-            self?.onTierChanged?(tier)
-        }
-    }
-
-    /// Without a branch there is no button.
-    @objc dynamic func setBranch(_ name: String?) {
-        guard name != branchButton.accessibilityValue || (name != nil) != branchButton.isUserInteractionEnabled else { return }
         updateControls { [self] in
-            // A button on its way out keeps the name it had.
-            name.map { setTitle($0, on: branchButton) }
-            branchButton.accessibilityValue = name
-            setControl(branchButton, visible: name != nil)
+            let shown = !tiers.isEmpty
+            tierButton.alpha = shown ? 1 : 0
+            tierButton.isUserInteractionEnabled = shown
+            tierButton.accessibilityElementsHidden = !shown
+            tierButton.accessibilityValue = Self.title(for: selected)
         }
     }
 
-    @objc dynamic func setOutputCancellation(_ cancel: (() -> Void)?) {
-        cancelOutput = cancel
-        updateControls { [self] in setControl(stopButton, visible: cancel != nil) }
+    /// Nothing to send: the disc greys; a run going and nothing typed: it is
+    /// the stop.
+    func setSendState(isBusy: Bool, hasContent: Bool) {
+        // Sent while the state is unchanged too: the disc is drawn here, and the
+        // first call after the row is built is the one that decides its colour.
+        let stop = isBusy && !hasContent
+        sendIsStop = stop
+        let able = stop || hasContent
+        sendButton.iconView.image = UIImage(systemName: stop ? "stop.fill" : "arrow.up")?
+            .withRenderingMode(.alwaysTemplate)
+        sendButton.fillColor = stop
+            ? ComposerPalette.stop
+            : (hasContent ? (isBusy ? ComposerPalette.queued : ComposerPalette.send) : ComposerPalette.inert)
+        sendButton.iconView.tintColor = able
+            ? ComposerPalette.label(on: sendButton.fillColor ?? ComposerPalette.inert)
+            : .secondaryLabel
+        sendButton.isUserInteractionEnabled = able
+        sendButton.accessibilityLabel = stop
+            ? String(localized: "Stop Generating")
+            : String(localized: "Send")
     }
 
-    private func setMenu<Option: Equatable>(
-        on control: UIButton, label: String, options: [Option], selected: Option,
-        title: (Option) -> String, onSelect: @escaping (Option) -> Void,
-    ) {
-        let current = title(selected)
+    /// The context's fill, from the agent's last record of it; nothing to
+    /// show until it has recorded one. Tappable only between runs.
+    func setContextUsage(_ usage: ChatContextUsage?, compactable: Bool) {
+        usageButton.isAvailable = compactable
+        guard usageButton.usage != usage else { return }
         updateControls { [self] in
-            setControl(control, visible: !options.isEmpty)
-            setTitle(current, on: control)
-            control.accessibilityLabel = label
-            control.accessibilityValue = current
+            usageButton.set(usage)
+            heightPublisher.send(isUserInteractionEnabled ? preferredHeight : 0)
         }
-        control.menu = UIMenu(children: options.map { option in
-            UIAction(title: title(option), state: option == selected ? .on : .off) { _ in onSelect(option) }
-        })
     }
 
-    @objc private dynamic func setTitle(_ title: String, on control: UIButton) {
-        func width(titled title: String?) -> CGFloat {
-            control.configuration?.title = title
-            control.updateConfiguration()
-            return control.intrinsicContentSize.width
+    /// The panel under the row is open: the ring says so, and says a tap folds
+    /// it again.
+    func setContextExpanded(_ expanded: Bool) {
+        usageButton.setExpanded(expanded)
+    }
+
+    /// The import panel is open: the plus draws as a close, so the same tap
+    /// that opened it folds it away.
+    func setPanelOpen(_ open: Bool) {
+        updateControls { [self] in
+            addButton.change(symbolName: open ? "xmark" : "plus")
+            addButton.accessibilityLabel = open
+                ? String(localized: "Close")
+                : String(localized: "Add Attachment")
         }
-        guard titles[control]?.text != title else { return }
-        let icon = width(titled: nil)
-        titles[control] = (title, .init(full: width(titled: title), icon: icon, isName: control === button || control === branchButton))
     }
 
-    @objc private dynamic func setControl(_ control: UIButton, visible: Bool) {
-        control.alpha = visible ? 1 : 0
-        control.isUserInteractionEnabled = visible
-        control.accessibilityElementsHidden = !visible
+    // MARK: - Picking
+
+    private func tapSend() {
+        if sendIsStop {
+            onStopTapped?()
+        } else {
+            onSendTapped?()
+        }
     }
 
-    @objc private dynamic func updateControls(_ changes: @escaping () -> Void) {
-        performAnimated { [self] in
+    // MARK: - Layout
+
+    /// As tall as the tallest thing on the row.
+    private var preferredHeight: CGFloat {
+        max(modePill.intrinsicContentSize.height, ComposerMetrics.Send.diameter)
+    }
+
+    private func updateControls(_ changes: @escaping () -> Void) {
+        let update = { [self] in
             changes()
             setNeedsLayout()
             layoutIfNeeded()
         }
+        if window != nil, !UIAccessibility.isReduceMotionEnabled {
+            doWithAnimation(update)
+        } else {
+            UIView.performWithoutAnimation(update)
+        }
     }
 
-    private static func title(for effort: AgentReasoningEffort) -> String {
+    /// The word for a level, as the sheet of levels lists it.
+    static func title(for effort: AgentReasoningEffort) -> String {
         switch effort {
         case .off: String(localized: "Off")
         case .minimal: String(localized: "Minimal")
@@ -129,7 +251,8 @@ final class ComposerModelBar: ComposerSectionView {
         }
     }
 
-    private static func title(for tier: AgentServiceTier?) -> String {
+    /// The speed's name; nil is the standard tier, which every model has.
+    static func title(for tier: AgentServiceTier?) -> String {
         switch tier {
         case nil: String(localized: "Standard")
         case .priority: String(localized: "Fast")
@@ -139,28 +262,73 @@ final class ComposerModelBar: ComposerSectionView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard bounds.width > 0 else { return }
-        let spacing: CGFloat = 10
-        let shown = controls.filter(\.isUserInteractionEnabled)
-        let items = shown.map { titles[$0]?.width ?? .init(full: $0.intrinsicContentSize.width, icon: $0.intrinsicContentSize.width) }
-        let yielding = [stopButton, tierButton, effortButton, branchButton].compactMap(shown.firstIndex(of:))
-        let widths = ComposerBarWidths.fit(items, yielding: yielding, spacing: spacing, in: bounds.width)
-        let total = widths.reduce(0, +) + spacing * CGFloat(max(shown.count - 1, 0))
-        var x = max(0, (bounds.width - total) / 2)
-        for control in controls {
-            let position = shown.firstIndex(of: control)
-            let width = position.map { widths[$0] } ?? titles[control]?.width.full ?? control.intrinsicContentSize.width
-            if let position, let title = titles[control]?.text {
-                let fitting = width > items[position].icon ? title : nil
-                if control.configuration?.title != fitting {
-                    control.configuration?.title = fitting
-                    control.updateConfiguration()
-                }
-            }
-            control.frame = directionalFrame(CGRect(x: x, y: 0, width: width, height: button.intrinsicContentSize.height))
-            if position != nil {
-                x += width + spacing
-            }
+        let height = preferredHeight
+        let mid = (bounds.height - height) / 2
+        let spacing = ComposerMetrics.Spacing.xs
+
+        // The right pair keeps the row's end: the plus, then the send, in the
+        // order they are pressed — a draft is finished before it leaves.
+        let sendSize = ComposerMetrics.Send.diameter
+        let sendFrame = CGRect(
+            x: bounds.width - sendSize,
+            y: (bounds.height - sendSize) / 2,
+            width: sendSize,
+            height: sendSize,
+        )
+        sendButton.frame = directionalFrame(sendFrame)
+        addButton.frame = directionalFrame(CGRect(
+            x: sendFrame.minX - spacing - sendSize,
+            y: sendFrame.minY,
+            width: sendSize,
+            height: sendSize,
+        ))
+
+        // The left side reads in the order it is decided in: what the run may
+        // do, which model answers, how hard it thinks, how full the context is.
+        var x: CGFloat = 0
+        let pillSize = modePill.intrinsicContentSize
+        modePill.frame = directionalFrame(CGRect(
+            x: x,
+            y: (bounds.height - pillSize.height) / 2,
+            width: pillSize.width,
+            height: pillSize.height,
+        ))
+        x += pillSize.width + ComposerMetrics.Spacing.sm
+
+        let iconSize = sendSize
+        let markSize = ComposerMetrics.Send.iconSize + 6
+        modelButton.iconInset = (iconSize - markSize) / 2
+        modelButton.frame = directionalFrame(CGRect(
+            x: x, y: mid, width: iconSize, height: iconSize,
+        ))
+        x += iconSize + spacing
+
+        // The lightning is one control again: its colour says which level is
+        // set, so it takes a slot of its own and no room for a word. The brain
+        // is the one mark here a reader looks for by shape, so it fills that
+        // slot rather than floating small inside it.
+        let lightning = iconSize * 0.75
+        effortButton.iconInset = 0
+        effortButton.frame = directionalFrame(CGRect(
+            x: x, y: (bounds.height - lightning) / 2, width: lightning, height: lightning,
+        ))
+        x += lightning + spacing
+
+        // The speed, where the model offers one, sits between the effort and
+        // the ring; hidden, it takes no room.
+        if tierButton.alpha > 0 {
+            tierButton.frame = directionalFrame(CGRect(
+                x: x, y: mid, width: iconSize, height: iconSize,
+            ))
+            x += iconSize + spacing
         }
+
+        let ringSize = ContextUsageButton.size
+        usageButton.frame = directionalFrame(CGRect(
+            x: x,
+            y: (bounds.height - ringSize) / 2,
+            width: ringSize,
+            height: ringSize,
+        ))
     }
 }

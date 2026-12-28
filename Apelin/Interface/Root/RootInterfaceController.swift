@@ -2,53 +2,92 @@ import Litext
 import Then
 import UIKit
 
-final class RootInterfaceController: UIViewController, UINavigationControllerDelegate, UIGestureRecognizerDelegate {
-    private static let sidebarWidth: CGFloat = 340
-    private static let minimumPageWidth: CGFloat = 402
-    private static let drawerMargin: CGFloat = 64
-    private static let maximumDrawerWidth: CGFloat = 400
-
+/// The root, laid out as ChatGPT and FlowDown lay out theirs. Wide (a
+/// regular width with room for the sidebar beside an iPhone-wide page: an
+/// iPad full screen, an iPhone Duo's inner display held sideways), the
+/// sidebar sits beside the detail column, and the button first on the detail
+/// bar hides it or brings it back. Narrow (a compact width, or a regular one
+/// without that room: an iPhone, an iPhone Duo's outer display or its inner
+/// one held upright), the detail column is the screen and the sidebar a
+/// drawer under it: the same button, or a pan toward the trailing side on a
+/// page at the root of the column, slides the page aside to show it; a tap
+/// or a pan back on what is left of the page, or picking a conversation,
+/// slides it back. A drawer always has a conversation behind it, never the
+/// icon. While the sidebar is out of sight, a new conversation is the last
+/// item on the detail bar. Right to left, all of it is mirrored: the sidebar
+/// is on the right and the drawer comes out from there.
+final class RootInterfaceController: UIViewController {
+    /// The detail column's stack.
     let navigator = DetailNavigator()
     private let sidebar = SidebarController()
     private let chatRuntime = ChatRuntime()
     @objc private dynamic var restoredChat = false
     @objc private dynamic var opensChatAfterWelcome = false
+    /// An `apelin://` link that came before the conversations were read,
+    /// or an import that came during the welcome.
     private var pendingLink: ApelinLink?
+    /// A link is being looked up: the launch's own restore waits for it.
     @objc private dynamic var isResolvingLink = false
+    @objc private dynamic lazy var sidebarNavigation = UINavigationController(rootViewController: sidebar)
+    /// The conversation page, made once and handed each conversation picked.
+    /// Its Delete Conversation… goes through the sidebar's Delete, which
+    /// leaves the page to what is picked next.
+    @objc private dynamic lazy var chatController: ChatController = {
+        let page = ChatController()
+        page.runtime = chatRuntime
+        page.onDelete = { [weak self, weak page] id in
+            self?.sidebar.delete(id, from: .moreMenu, presenter: page)
+        }
+        page.onOpenChat = { [weak self] summary in
+            // `open` moves the sidebar's highlight with the page
+            self?.open(summary, picked: true)
+        }
+        return page
+    }()
+
+    /// Beside the page, the sidebar is always this wide.
+    private static let sidebarWidth: CGFloat = 340
+    /// The narrowest page the sidebar goes beside: an iPhone's width.
+    private static let minimumPageWidth: CGFloat = 402
+    /// What an open drawer leaves of the page, to tap or pan it back.
+    private static let drawerMargin: CGFloat = 64
+    /// The widest a drawer gets, in an iPhone's landscape.
+    private static let maximumDrawerWidth: CGFloat = 400
+
+    /// The page covers the shade, and the shade takes the tap and the pan
+    /// that close an open drawer.
+    private let shade = DrawerShade()
+
+    /// Wide, the sidebar's button hides it.
     @objc private dynamic var isSidebarHidden = false
+    /// Narrow, how far the drawer is out: 0 closed, 1 open, between while a
+    /// pan moves it.
     @objc private dynamic var drawerProgress: CGFloat = 0
+    /// The progress a pan started from.
     @objc private dynamic var panStart: CGFloat = 0
+    /// The layout last applied, to notice the window crossing between the two.
     private var laidOutAsDrawer: Bool?
 
-    @objc private dynamic lazy var sidebarNavigation = UINavigationController(rootViewController: sidebar)
-    @objc private dynamic lazy var chatController = ChatController().then { page in
-        page.runtime = chatRuntime
-        page.onDelete = { [weak self, weak page] id in self?.sidebar.delete(id, from: .moreMenu, presenter: page) }
-        page.onSelectHistoryChat = { [weak self] chat in self?.sidebar.select(chat) }
-    }
-
-    @objc private dynamic lazy var shade = UIButton(type: .custom, primaryAction: UIAction { [weak self] _ in
-        self?.setDrawerOpen(false)
-    }).then {
-        $0.backgroundColor = UIColor.black.withAlphaComponent(0.25)
-        $0.accessibilityLabel = String(localized: "Hide Sidebar")
-    }
-
+    /// Narrow: a compact width, or a regular one without the room for the
+    /// sidebar beside a page an iPhone's width. A regular width is not
+    /// always an iPad's: an iPhone Duo's inner display held upright is
+    /// 669 pt wide, and beside the sidebar its page was 329. There the
+    /// sidebar comes out over the page, as a split view's does in an iPad's
+    /// portrait. Read on every layout: the window changes width under the
+    /// running app.
     @objc private dynamic var isDrawer: Bool {
         let width = viewIfLoaded?.bounds.width ?? 0
-        return traitCollection.horizontalSizeClass == .compact || (width > 0 && width < Self.sidebarWidth + Self.minimumPageWidth)
+        return traitCollection.horizontalSizeClass == .compact
+            || (width > 0 && width < Self.sidebarWidth + Self.minimumPageWidth)
     }
 
     @objc private dynamic var drawerWidth: CGFloat {
         min(view.bounds.width - Self.drawerMargin, Self.maximumDrawerWidth)
     }
 
+    /// Whether the sidebar is on screen, beside the page or over it.
     @objc private dynamic var isSidebarShown: Bool {
         isDrawer ? drawerProgress > 0 : !isSidebarHidden
-    }
-
-    @objc private dynamic static var savedChatID: UUID? {
-        UserDefaults.standard.string(forKey: "chat.selectedID").flatMap(UUID.init(uuidString:))
     }
 
     init() {
@@ -56,22 +95,86 @@ final class RootInterfaceController: UIViewController, UINavigationControllerDel
         sidebar.runtime = chatRuntime
         sidebar.onSelect = { [weak self] chat, picked in self?.open(chat, picked: picked) }
         sidebar.onProjectsLoaded = { [weak self] in self?.restoreChatIfReady() }
+        // startNewChat has just put that conversation on the page
         sidebar.onSendPrompt = { [weak self] text in self?.chatController.sendPrompt(text) }
         chatRuntime.onChange = { [weak self] in
             guard let self else { return }
             sidebar.refresh()
             restoreChatIfReady()
             chatController.refreshRuntime()
+            // after everything above has read the new state: the page leaves a
+            // conversation the runtime no longer has
+            leaveGoneChat()
             ChatWidgetPublisher.shared.chatsChanged()
         }
         ChatWidgetPublisher.shared.attach(chatRuntime)
         ChatRuntime.active = chatRuntime
         chatRuntime.onDraftRestored = { [weak self] id in self?.chatController.restoreDraft(for: id) }
-        chatRuntime.onUnsentReturned = { [weak self] id, returned in self?.chatController.unsentReturned(returned, to: id) }
-        chatRuntime.onError = { [weak self] error in self?.presentNotice(title: "Unable to Load Chats", message: error.readableMessage) }
-        chatRuntime.onSaveFailure = { [weak self] error in self.map { StorageWarning.saveFailed(error, from: $0) } }
+        chatRuntime.onUnsentReturned = { [weak self] id, returned in
+            self?.chatController.unsentReturned(returned, to: id)
+        }
+        chatRuntime.onError = { [weak self] error in
+            self?.presentNotice(title: "Unable to Load Chats", message: error.readableMessage)
+        }
+        chatRuntime.onSaveFailure = { [weak self] error in
+            guard let self else { return }
+            StorageWarning.saveFailed(error, from: self)
+        }
         chatRuntime.onSaveRecovered = { StorageWarning.saveRecovered() }
-        chatRuntime.onBuildsCompleted = { [weak self] count in self.map { StarPrompt.buildsCompleted(count, from: $0) } }
+        chatRuntime.onBuildsCompleted = { [weak self] count in
+            guard let self else { return }
+            StarPrompt.buildsCompleted(count, from: self)
+        }
+    }
+
+    /// A restored chat already names its project. A fresh phone chat must
+    /// wait for the sidebar's saved project, rather than racing it into General.
+    @objc private dynamic func restoreChatIfReady() {
+        guard !WelcomeFlow.shouldPresent, chatRuntime.isLoaded, !isResolvingLink else { return }
+        if let link = pendingLink {
+            pendingLink = nil
+            open(link)
+            // an import's sheet goes over the page the launch still restores
+            guard Self.isImport(link) else { return }
+        }
+        guard !restoredChat else { return }
+        // What the reader chose in Settings ▸ Chat decides between the
+        // conversation they were last in and a new one.
+        if Preferences.launch == .newChat {
+            guard sidebar.hasLoadedProjects else { return }
+            restoredChat = true
+            sidebar.startNewChat(picked: false)
+            return
+        }
+        if let saved = Self.savedChatID, let summary = chatRuntime.summary(saved) {
+            restore(summary)
+        } else if sidebar.hasLoadedProjects {
+            // Nothing was open last, or its record is gone: the conversation
+            // touched most recently is where the reader was.
+            if let recent = chatRuntime.records.values
+                .map(\.summary)
+                .max(by: { $0.lastInteraction < $1.lastInteraction })
+            {
+                restore(recent)
+            } else {
+                restoredChat = true
+                if isDrawer || traitCollection.userInterfaceIdiom == .phone || opensChatAfterWelcome {
+                    sidebar.startNewChat(picked: false)
+                }
+            }
+        }
+    }
+
+    /// The conversation at launch: `open` puts it on the page and moves the
+    /// sidebar's highlight with it, so neither is shown without the other.
+    private func restore(_ summary: ChatSummary) {
+        restoredChat = true
+        open(summary, picked: false)
+    }
+
+    /// The conversation shown last, to show again at launch.
+    @objc private dynamic static var savedChatID: UUID? {
+        UserDefaults.standard.string(forKey: "chat.selectedID").flatMap(UUID.init(uuidString:))
     }
 
     @available(*, unavailable)
@@ -79,38 +182,37 @@ final class RootInterfaceController: UIViewController, UINavigationControllerDel
         fatalError("Use init()")
     }
 
-    @objc private dynamic func restoreChatIfReady() {
-        guard !WelcomeFlow.shouldPresent, chatRuntime.isLoaded, !isResolvingLink else { return }
-        if let link = pendingLink {
-            pendingLink = nil
-            open(link)
-            guard link.isImport else { return }
-        }
-        guard !restoredChat else { return }
-        if let saved = Self.savedChatID, let summary = chatRuntime.records[saved]?.summary {
-            restoredChat = true
-            sidebar.select(summary)
-        } else if sidebar.hasLoadedProjects {
-            restoredChat = true
-            if isDrawer || traitCollection.userInterfaceIdiom == .phone || opensChatAfterWelcome {
-                sidebar.startNewChat(picked: false)
-            }
-        }
-    }
-
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .panelBackground
-        AccountCatalogCache.shared.warmUp()
         Task { await chatRuntime.load(keeping: Self.savedChatID) }
-        for (name, action) in [
-            (UIApplication.willEnterForegroundNotification, #selector(enteredForeground)),
-            (UIApplication.didEnterBackgroundNotification, #selector(enteredBackground)),
-            (UIApplication.didBecomeActiveNotification, #selector(syncViewedChat)),
-            (UIApplication.willResignActiveNotification, #selector(resignedActive)),
-        ] {
-            NotificationCenter.default.addObserver(self, selector: action, name: name, object: nil)
-        }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(enteredForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil,
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(enteredBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(syncViewedChat),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil,
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(resignedActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil,
+        )
+
+        // the detail column sits a step above the sidebar: in the dark its
+        // grounds resolve to their elevated shade, as a sheet's do
         if #available(iOS 17.0, *) {
             navigator.traitOverrides.userInterfaceLevel = .elevated
         } else {
@@ -124,35 +226,63 @@ final class RootInterfaceController: UIViewController, UINavigationControllerDel
         navigator.delegate = self
         navigator.view.layer.shadowColor = UIColor.black.cgColor
         navigator.view.layer.shadowRadius = 12
+
+        shade.onClose = { [weak self] in self?.setDrawerOpen(false) }
+        shade.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(panDrawer)).then {
+            $0.delegate = self
+        })
         view.addSubview(shade)
-        for target in [shade as UIView, navigator.view!] {
-            target.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(panDrawer)).then { $0.delegate = self })
-        }
+        // the pan that brings the drawer out starts anywhere on the page
+        navigator.view.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(panDrawer)).then {
+            $0.delegate = self
+        })
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        guard WelcomeFlow.shouldPresent else { StorageWarning.checkFreeSpace(from: self); return }
+        guard WelcomeFlow.shouldPresent else {
+            StorageWarning.checkFreeSpace(from: self)
+            return
+        }
         presentWelcome()
     }
 
+    /// Space freed while the app was away lets the chats kept in memory
+    /// be written; space still short is said again only after a save worked.
     @objc private dynamic func enteredForeground() {
         chatRuntime.retryUnsaved()
+        // A run whose end the app never read — the app was killed in the
+        // middle of it, or the host restarted — ends here rather than only
+        // at the next launch.
+        Task { await chatRuntime.reconcileRuns() }
         StorageWarning.checkFreeSpace(from: self)
     }
 
+    /// What streamed or was typed since the last write goes to disk before
+    /// the app is suspended, rather than at the end of its interval.
     @objc private dynamic func enteredBackground() {
         let task = UIApplication.shared.beginBackgroundTask(withName: "Save Chats")
-        chatRuntime.saveNow { UIApplication.shared.endBackgroundTask(task) }
+        chatRuntime.saveNow {
+            UIApplication.shared.endBackgroundTask(task)
+        }
     }
 
+    /// Out of the reader's sight, the conversation on the page is no longer
+    /// looked at: a reply that comes meanwhile leaves it unread, until the
+    /// app is back in front with it.
     @objc private dynamic func resignedActive() {
         chatRuntime.viewedChat = nil
     }
 
+    /// Tells the runtime which conversation the reader is looking at
+    /// (`ChatRuntime.viewedChat`): the one on the conversation page, while
+    /// that page is the column's, no drawer is out over it and the app is
+    /// in front. A sheet over the page does not count: nothing tells the
+    /// page when one goes, and its conversation is still the page under it.
     @objc private dynamic func syncViewedChat() {
+        let page = navigator.topViewController as? ChatController
         let isLooking = UIApplication.shared.applicationState == .active && !(isDrawer && drawerProgress > 0)
-        chatRuntime.viewedChat = isLooking ? (navigator.topViewController as? ChatController)?.chat?.id : nil
+        chatRuntime.viewedChat = isLooking ? page?.chat?.id : nil
     }
 
     @objc dynamic func presentWelcome() {
@@ -162,77 +292,129 @@ final class RootInterfaceController: UIViewController, UINavigationControllerDel
             if let project {
                 restoredChat = true
                 sidebar.openCreatedProject(project)
+                // a link held through the welcome opens now, if there was one
+                restoreChatIfReady()
             } else {
                 opensChatAfterWelcome = true
+                restoreChatIfReady()
             }
-            restoreChatIfReady()
         }
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         if laidOutAsDrawer != isDrawer {
+            // a window narrowed with the sidebar beside the page, or widened
+            // with the drawer out, starts the other layout closed and shown
             laidOutAsDrawer = isDrawer
             drawerProgress = 0
             isSidebarHidden = false
             syncBarItems()
             syncVisibility()
             if isDrawer, restoredChat, navigator.viewControllers.first is NothingSelectedController {
-                // Re-check after this layout pass settles (issue #38).
+                // After this pass: showing a page lays the columns out again.
+                // This pass may be that very showing. Launched in the
+                // background (a Live Activity relaunches the app after a
+                // reboot), the scene is not laid out before the saved
+                // conversation is restored, and its first layout comes inside
+                // the restore's own showing of it. So the icon is checked
+                // again once the page is in (issue #38).
                 DispatchQueue.main.async { [weak self] in
                     guard let self, isDrawer, navigator.viewControllers.first is NothingSelectedController else { return }
                     sidebar.startNewChat(picked: false)
                 }
             }
+            // a drawer that was out is gone; after this pass, since reading
+            // a conversation redraws the sidebar and the page
             DispatchQueue.main.async { [weak self] in self?.syncViewedChat() }
         }
         layoutColumns()
     }
 
+    /// Places both columns for the current state; inside an animation
+    /// block, it is what the animation moves to. Worked out left to right
+    /// and mirrored right to left.
     @objc private dynamic func layoutColumns() {
         let bounds = view.bounds
-        let width = isDrawer ? drawerWidth : (isSidebarHidden ? 0 : Self.sidebarWidth)
-        let shift = isDrawer ? view.directionalOffset(width * drawerProgress) : 0
-        let sidebarFrame = CGRect(x: isDrawer ? 0 : width - Self.sidebarWidth, y: 0, width: isDrawer ? width : Self.sidebarWidth, height: bounds.height)
-        let sidebarShift = isDrawer ? view.directionalOffset(-width * 0.25 * (1 - drawerProgress)) : 0
-        let detailFrame = isDrawer ? bounds : view.directionalFrame(CGRect(x: width, y: 0, width: bounds.width - width, height: bounds.height))
-        place(sidebarNavigation.view, in: view.directionalFrame(sidebarFrame), shift: sidebarShift)
-        place(navigator.view, in: detailFrame, shift: shift)
-        place(shade, in: bounds, shift: shift)
-        shade.alpha = isDrawer ? drawerProgress : 0
-        navigator.view.layer.shadowOpacity = isDrawer ? 0.15 : 0
+        if isDrawer {
+            let width = drawerWidth
+            let shift = view.directionalOffset(width * drawerProgress)
+            // the drawer comes out from under the page, a little behind it
+            place(
+                sidebarNavigation.view,
+                in: view.directionalFrame(CGRect(x: 0, y: 0, width: width, height: bounds.height)),
+                shift: view.directionalOffset(-width * 0.25 * (1 - drawerProgress)),
+            )
+            place(navigator.view, in: bounds, shift: shift)
+            place(shade, in: bounds, shift: shift)
+            shade.alpha = drawerProgress
+            navigator.view.layer.shadowOpacity = 0.15
+        } else {
+            let width = isSidebarHidden ? 0 : Self.sidebarWidth
+            place(
+                sidebarNavigation.view,
+                in: view.directionalFrame(
+                    CGRect(x: width - Self.sidebarWidth, y: 0, width: Self.sidebarWidth, height: bounds.height),
+                ),
+                shift: 0,
+            )
+            place(
+                navigator.view,
+                in: view.directionalFrame(CGRect(x: width, y: 0, width: bounds.width - width, height: bounds.height)),
+                shift: 0,
+            )
+            place(shade, in: bounds, shift: 0)
+            shade.alpha = 0
+            navigator.view.layer.shadowOpacity = 0
+        }
         navigator.view.layer.shadowPath = UIBezierPath(rect: navigator.view.bounds).cgPath
     }
 
+    /// By bounds and center, which hold under a transform, then the
+    /// transform: a pan moves only the transform.
     @objc private dynamic func place(_ subview: UIView, in frame: CGRect, shift: CGFloat) {
         subview.bounds = CGRect(origin: .zero, size: frame.size)
         subview.center = CGPoint(x: frame.midX, y: frame.midY)
         subview.transform = CGAffineTransform(translationX: shift, y: 0)
     }
 
+    /// What is out of sight is out of reach too: an offscreen sidebar is
+    /// hidden, and a page under an open drawer is not read.
     @objc private dynamic func syncVisibility() {
         sidebarNavigation.view.isHidden = !isSidebarShown
         shade.isHidden = !isDrawer || drawerProgress == 0
         navigator.view.accessibilityElementsHidden = isDrawer && drawerProgress > 0
     }
 
-    @objc private dynamic func animateLayout(velocity: CGFloat = 0) {
+    @objc private dynamic func animateLayout(velocity: CGFloat = 0, completion: (() -> Void)? = nil) {
+        // shown before it moves in; hidden only once it is out
         sidebarNavigation.view.isHidden = false
         shade.isHidden = !isDrawer
-        UIView.animate(withDuration: 0.4, delay: 0, usingSpringWithDamping: 1, initialSpringVelocity: velocity, options: [.allowUserInteraction, .beginFromCurrentState]) {
+        UIView.animate(
+            withDuration: 0.4,
+            delay: 0,
+            usingSpringWithDamping: 1,
+            initialSpringVelocity: velocity,
+            options: [.allowUserInteraction, .beginFromCurrentState],
+        ) {
             self.layoutColumns()
             self.navigator.view.layoutIfNeeded()
         } completion: { _ in
             self.syncVisibility()
+            completion?()
         }
     }
 
+    // MARK: - Showing and hiding the sidebar
+
     @objc dynamic func setDrawerOpen(_ open: Bool, velocity: CGFloat = 0) {
         guard isDrawer else { return }
+        // the keyboard goes with the column it typed into
         (open ? navigator.view : sidebarNavigation.view).endEditing(true)
         drawerProgress = open ? 1 : 0
         syncBarItems()
         animateLayout(velocity: velocity)
+        // the page under an open drawer is not looked at
         syncViewedChat()
     }
 
@@ -256,9 +438,11 @@ final class RootInterfaceController: UIViewController, UINavigationControllerDel
             sidebarNavigation.view.isHidden = false
             shade.isHidden = false
         case .changed:
-            drawerProgress = min(max(panStart + view.directionalOffset(pan.translation(in: view).x) / width, 0), 1)
+            let travel = view.directionalOffset(pan.translation(in: view).x)
+            drawerProgress = min(max(panStart + travel / width, 0), 1)
             layoutColumns()
         case .ended:
+            // positive toward the trailing side, the way the drawer comes out
             let velocity = view.directionalOffset(pan.velocity(in: view).x)
             let open = abs(velocity) > 300 ? velocity > 0 : drawerProgress > 0.5
             let distance = abs((open ? 1 : 0) - drawerProgress) * width
@@ -274,6 +458,20 @@ final class RootInterfaceController: UIViewController, UINavigationControllerDel
         return true
     }
 
+    // MARK: - The detail column
+
+    /// The picked conversation on the one conversation page, and the sidebar
+    /// highlighting it: the two move together, so what the reader reads is
+    /// what the sidebar names. With none left picked, beside the sidebar the
+    /// column shows the icon, and behind a drawer a new conversation. The page
+    /// is put back at the root only when something else is there; otherwise it
+    /// takes the conversation where it is. Only a conversation the reader
+    /// picked puts the drawer away. What is shown is what the reader looks at,
+    /// unless a drawer is out over it (`syncViewedChat`).
+    ///
+    /// Every way to a conversation goes through here — a row, New Chat, the
+    /// launch, a fork, an `apelin://` link — so the page and the highlight
+    /// cannot end up naming different conversations.
     private func open(_ chat: ChatSummary?, picked: Bool) {
         defer { syncViewedChat() }
         guard let chat else {
@@ -284,6 +482,7 @@ final class RootInterfaceController: UIViewController, UINavigationControllerDel
             }
             return
         }
+        sidebar.highlight(chat)
         UserDefaults.standard.set(chat.id.uuidString, forKey: "chat.selectedID")
         chatController.use(chat)
         if navigator.viewControllers.first !== chatController {
@@ -296,18 +495,55 @@ final class RootInterfaceController: UIViewController, UINavigationControllerDel
         }
     }
 
+    /// The conversation on the page has gone from the runtime — its record
+    /// taken with its project's folder (`forgetDeletedProjects`), or a delete
+    /// that nothing picked the next one after. It is left the way a delete
+    /// leaves it: the sidebar moves to the newest conversation its workspace
+    /// still has and the page follows it (`open(_:picked:)`), or the column
+    /// goes back to the icon, so a conversation that is no longer there is
+    /// never left on screen as if it were. After this change has reached
+    /// everything else — the sidebar and the page have just read it — and
+    /// only while the page still shows the one that went.
+    private func leaveGoneChat() {
+        guard let shown = chatController.chat, chatRuntime.summary(shown.id) == nil else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  chatController.chat?.id == shown.id,
+                  chatRuntime.summary(shown.id) == nil
+            else { return }
+            sidebar.recovered(from: shown.id)
+            guard chatController.chat?.id == shown.id else { return }
+            // nothing highlighted to move: the page goes to the conversation
+            // the sidebar does name, or leaves the column with none
+            open(sidebar.selectedChat, picked: false)
+        }
+    }
+
+    /// Opens an `apelin://` link: its conversation, in its project, as if
+    /// picked, which on an iPhone puts the drawer away. It is opened the one
+    /// way a conversation is (`open(_:picked:)`), so the page leaves the one
+    /// it showed rather than the sidebar's highlight moving alone. One that
+    /// names nothing leaves the page as it was and says so. A link before the
+    /// conversations are read waits for them, and the launch shows it instead
+    /// of the conversation saved; one that comes during the welcome waits for
+    /// it to finish too — a link tapped in a message, a notification or a
+    /// widget is what brought the reader here, so dropping it silently leaves
+    /// them on a conversation they did not ask for. A prompt goes into a new
+    /// General Chat's composer with the keyboard up, and waits there for the
+    /// reader's Send. An import is a sheet over the page
+    /// (`RepositoryImportFlow`).
     func open(_ link: ApelinLink) {
         guard link != .app else { return }
-        guard !WelcomeFlow.shouldPresent else { pendingLink = link.isImport ? link : pendingLink; return }
-        guard chatRuntime.isLoaded else { pendingLink = link; return }
-        if link.isImport {
-            guard case let .importRepository(address, branch) = link else { RepositoryImportFlow.reportUnreadableLink(); return }
-            RepositoryImportFlow.open(RepositoryImportPlan.Request(address: address, branch: branch), from: self) { [weak self] project, imported in
-                guard let self else { return }
-                guard imported else { open(.project(project.projectID ?? project.name)); return }
-                restoredChat = true
-                sidebar.openCreatedProject(project)
-            }
+        guard !WelcomeFlow.shouldPresent else {
+            pendingLink = link
+            return
+        }
+        guard chatRuntime.isLoaded else {
+            pendingLink = link
+            return
+        }
+        guard !Self.isImport(link) else {
+            openImport(link)
             return
         }
         isResolvingLink = true
@@ -321,23 +557,60 @@ final class RootInterfaceController: UIViewController, UINavigationControllerDel
                 return
             }
             restoredChat = true
-            let (summary, draft): (ChatSummary, String?) = switch destination {
-            case let .chat(summary): (summary, nil)
-            case let .newChat(project, draft): (chatRuntime.newChat(project: project, preferring: nil), draft)
+            switch destination {
+            case let .chat(summary):
+                open(summary, picked: true)
+            case let .newChat(project, draft):
+                let summary = chatRuntime.newChat(project: project, preferring: nil)
+                if let draft {
+                    chatRuntime.saveDraft(ComposerDraft(text: draft), for: summary.id)
+                }
+                // the page first: the draft and the keyboard are the
+                // conversation this link names, not the one it replaces
+                open(summary, picked: true)
+                guard draft != nil else { return }
+                // the conversation may have been on the page already, untouched
+                chatController.restoreDraft(for: summary.id)
+                chatController.beginTyping()
             }
-            if let draft {
-                chatRuntime.saveDraft(ComposerDraft(text: draft), for: summary.id)
-            }
-            sidebar.select(summary)
-            setDrawerOpen(false)
-            guard draft != nil else { return }
-            chatController.restoreDraft(for: summary.id)
-            chatController.beginTyping()
         }
     }
 
+    private static func isImport(_ link: ApelinLink) -> Bool {
+        switch link {
+        case .importRepository, .invalidImport: true
+        default: false
+        }
+    }
+
+    /// The import's confirmation; the project it opens, an imported one on
+    /// a new conversation that sends nothing, or one that had the
+    /// repository already as its link would open it.
+    private func openImport(_ link: ApelinLink) {
+        guard case let .importRepository(address, branch) = link else {
+            RepositoryImportFlow.reportUnreadableLink()
+            return
+        }
+        let request = RepositoryImportPlan.Request(address: address, branch: branch)
+        RepositoryImportFlow.open(request, from: self) { [weak self] project, imported in
+            guard let self else { return }
+            guard imported else {
+                open(.project(project.projectID ?? project.name))
+                return
+            }
+            restoredChat = true
+            sidebar.openCreatedProject(project)
+        }
+    }
+
+    /// The bar items the root owns on the top page: the sidebar's button
+    /// first on the leading side, and a new conversation last on the
+    /// trailing side while the sidebar, which has one, is out of sight.
+    /// One item per screen: a bar button item has one view, and a push
+    /// draws the departing and the arriving bar together.
     @objc private dynamic func syncBarItems() {
-        navigator.topViewController.map(syncBarItems(on:))
+        guard let top = navigator.topViewController else { return }
+        syncBarItems(on: top)
     }
 
     @objc private dynamic func syncBarItems(on controller: UIViewController) {
@@ -345,18 +618,87 @@ final class RootInterfaceController: UIViewController, UINavigationControllerDel
         let isRoot = navigator.viewControllers.first === controller
         var leading = (item.leftBarButtonItems ?? []).filter { !($0 is RootBarItem) }
         var trailing = (item.rightBarButtonItems ?? []).filter { !($0 is RootBarItem) }
+        // narrow, a page pushed above the root goes back to it with its back
+        // button; the drawer opens from the root
         if !isDrawer || isRoot {
             if leading.isEmpty {
                 item.leftItemsSupplementBackButton = true
             }
-            let label = isSidebarShown ? String(localized: "Hide Sidebar") : String(localized: "Show Sidebar")
-            leading.insert(RootBarItem(symbol: isDrawer ? "line.3.horizontal" : "sidebar.leading", label: label) { [weak self] in self?.toggleSidebar() }, at: 0)
+            let shown = isSidebarShown
+            leading.insert(
+                RootBarItem(
+                    image: UIImage(systemName: isDrawer ? "line.3.horizontal" : "sidebar.leading"),
+                    primaryAction: UIAction { [weak self] _ in self?.toggleSidebar() },
+                ).then {
+                    $0.accessibilityLabel = shown
+                        ? String(localized: "Hide Sidebar")
+                        : String(localized: "Show Sidebar")
+                },
+                at: 0,
+            )
         }
         if isRoot, !isSidebarShown {
-            trailing.insert(RootBarItem(symbol: "square.and.pencil", label: String(localized: "New Chat")) { [weak self] in self?.sidebar.startNewChat() }, at: 0)
+            // Read from the trailing edge in: the page's own menu keeps the
+            // edge, and the two shortcuts sit inside it — Git first, then
+            // New Chat — so the bar reads, left to right, New Chat, Git,
+            // and the menu.
+            let git = UIAction { [weak self] _ in self?.openGit() }
+            let newChat = UIAction { [weak self] _ in self?.sidebar.startNewChat() }
+            if #available(iOS 26.0, *) {
+                // Liquid Glass puts the bar's own controls in one capsule,
+                // as close as they should be.
+                trailing.append(
+                    RootBarItem(
+                        image: UIImage(systemName: "arrow.triangle.branch"),
+                        primaryAction: git,
+                    ).then {
+                        $0.accessibilityLabel = String(localized: "Git")
+                    },
+                )
+                trailing.append(
+                    RootBarItem(
+                        image: UIImage(systemName: "square.and.pencil"),
+                        primaryAction: newChat,
+                    ).then {
+                        $0.accessibilityLabel = String(localized: "New Chat")
+                    },
+                )
+            } else {
+                // Before it, the bar sets a gap of its own between items, and
+                // three of them took the room the conversation's name needs:
+                // the two shortcuts share one item and sit a couple of
+                // points apart in it.
+                trailing.append(RootBarItem(customView: rootToolGroup(git: git, newChat: newChat)))
+            }
         }
         item.leftBarButtonItems = leading.isEmpty ? nil : leading
         item.rightBarButtonItems = trailing.isEmpty ? nil : trailing
+    }
+
+    // MARK: - Root tools
+
+    /// The root's two shortcuts as one bar item, their glyphs a couple of
+    /// points apart: the gap the bar sets between items of its own is wider
+    /// than the room the conversation's name beside them can spare.
+    private func rootToolGroup(git: UIAction, newChat: UIAction) -> UIView {
+        RootToolGroup(tools: [
+            (symbol: "arrow.triangle.branch", label: String(localized: "Git"), action: git),
+            (symbol: "square.and.pencil", label: String(localized: "New Chat"), action: newChat),
+        ])
+    }
+
+    /// The visual Git page for the conversation's project, full screen —
+    /// it is a place to work in, not a card. A conversation with no project
+    /// (a temporary one) has no repository to show.
+    private func openGit() {
+        guard let project = chatController.chat?.projectName else {
+            presentNotice(
+                title: "No Project",
+                message: String(localized: "This conversation is not in a project, so it has no repository."),
+            )
+            return
+        }
+        presentPageFullScreen(GitController(projectName: project))
     }
 
     override var childForStatusBarStyle: UIViewController? {
@@ -370,37 +712,137 @@ final class RootInterfaceController: UIViewController, UINavigationControllerDel
     override var childForHomeIndicatorAutoHidden: UIViewController? {
         navigator
     }
+}
 
-    @objc dynamic func navigationController(_: UINavigationController, willShow viewController: UIViewController, animated _: Bool) {
+extension RootInterfaceController: UINavigationControllerDelegate {
+    @objc dynamic func navigationController(
+        _: UINavigationController,
+        willShow viewController: UIViewController,
+        animated _: Bool,
+    ) {
         syncBarItems(on: viewController)
     }
+}
 
+extension RootInterfaceController: UIGestureRecognizerDelegate {
+    /// Narrow only, and sideways: toward the trailing side (right, or left
+    /// right to left) on a root page with the drawer closed, back on the
+    /// shade with it open. Anything else is the page's: its scrolling, a
+    /// selection's handles, content scrolled sideways (a code block, a
+    /// table, the attachments) that this pan would move, and the swipe back
+    /// on a pushed page.
     @objc dynamic func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
-        guard let pan = gesture as? UIPanGestureRecognizer, isDrawer, presentedViewController == nil else { return false }
+        guard let pan = gesture as? UIPanGestureRecognizer, isDrawer, presentedViewController == nil else {
+            return false
+        }
         let velocity = pan.velocity(in: view)
         guard abs(velocity.x) > abs(velocity.y) else { return false }
         let outward = view.directionalOffset(velocity.x)
-        guard pan.view !== shade else { return outward < 0 }
+        if pan.view === shade {
+            return outward < 0
+        }
         let rightward = !view.laysOutRightToLeft
         var touched = navigator.view.hitTest(pan.location(in: navigator.view), with: nil)
-        while let current = touched {
-            let blocksPan = (current as? TextLabelView)?.selectionRange != nil
-                || (current as? UIScrollView).map { scroll in
-                    rightward ? scroll.contentOffset.x > -scroll.adjustedContentInset.left + 0.5
-                        : scroll.contentOffset.x < scroll.contentSize.width + scroll.adjustedContentInset.right - scroll.bounds.width - 0.5
-                } == true
-            if blocksPan {
+        while let view = touched {
+            if let text = view as? TextLabelView, text.selectionRange != nil {
                 return false
             }
-            touched = current.superview
+            if let scroll = view as? UIScrollView, scroll.scrollsSideways(underPanRightward: rightward) {
+                return false
+            }
+            touched = view.superview
         }
         return drawerProgress == 0 && outward > 0 && navigator.viewControllers.count == 1
     }
 }
 
-private final class RootBarItem: UIBarButtonItem {
-    convenience init(symbol: String, label: String, action: @escaping () -> Void) {
-        self.init(image: UIImage(systemName: symbol), primaryAction: UIAction { _ in action() })
-        accessibilityLabel = label
+/// The bar items `RootInterfaceController` puts on a page and takes back.
+private final class RootBarItem: UIBarButtonItem {}
+
+/// The root's own shortcuts on the chat page, in one bar item: the bar lays
+/// separate items out with a gap of its own, and three of them took the room
+/// the conversation's name needs. Two glyphs share a frame this close
+/// instead, each still a button of its own to a reader and to VoiceOver.
+private final class RootToolGroup: UIView {
+    /// One button's square, and the points between two of them.
+    private static let buttonSize: CGFloat = 34
+    private static let gap: CGFloat = 2
+
+    init(tools: [(symbol: String, label: String, action: UIAction)]) {
+        super.init(frame: CGRect(origin: .zero, size: Self.size(for: tools.count)))
+        for (index, tool) in tools.enumerated() {
+            var configuration = UIButton.Configuration.plain()
+            configuration.image = UIImage(systemName: tool.symbol)
+            configuration.contentInsets = .zero
+            let button = UIButton(configuration: configuration)
+            button.frame = CGRect(
+                x: CGFloat(index) * (Self.buttonSize + Self.gap),
+                y: 0,
+                width: Self.buttonSize,
+                height: Self.buttonSize,
+            )
+            button.autoresizingMask = [.flexibleTopMargin, .flexibleBottomMargin]
+            button.accessibilityLabel = tool.label
+            button.addAction(tool.action, for: .touchUpInside)
+            addSubview(button)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) {
+        fatalError("Use init(tools:)")
+    }
+
+    override var intrinsicContentSize: CGSize {
+        Self.size(for: subviews.count)
+    }
+
+    private static func size(for count: Int) -> CGSize {
+        guard count > 0 else { return .zero }
+        return CGSize(
+            width: CGFloat(count) * buttonSize + CGFloat(count - 1) * gap,
+            height: buttonSize,
+        )
+    }
+}
+
+private extension UIScrollView {
+    /// Whether a pan to the right (or left) would scroll this sideways: to
+    /// the right, content scrolled away from its left end comes back; to
+    /// the left, content with more of it on the right goes on.
+    func scrollsSideways(underPanRightward rightward: Bool) -> Bool {
+        if rightward {
+            return contentOffset.x > -adjustedContentInset.left + 0.5
+        }
+        return contentOffset.x < contentSize.width + adjustedContentInset.right - bounds.width - 0.5
+    }
+}
+
+/// Over the page while the drawer is out: dims it, and a tap on it puts
+/// the drawer away. VoiceOver reads it as that button.
+private final class DrawerShade: UIView {
+    @objc dynamic var onClose: (() -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor.black.withAlphaComponent(0.25)
+        isAccessibilityElement = true
+        accessibilityLabel = String(localized: "Hide Sidebar")
+        accessibilityTraits = .button
+        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(close)))
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) {
+        fatalError("Use init(frame:)")
+    }
+
+    @objc private dynamic func close() {
+        onClose?()
+    }
+
+    override func accessibilityActivate() -> Bool {
+        onClose?()
+        return true
     }
 }

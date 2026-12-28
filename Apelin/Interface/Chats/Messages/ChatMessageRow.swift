@@ -3,84 +3,149 @@ import Litext
 import MarkdownView
 import UIKit
 
-/// User bubble row (trailing, accent-tinted) or assistant markdown row with optional attachments.
-final class ChatMessageRow: ListRowView, UIContextMenuInteractionDelegate {
+/// User messages use FlowDown's trailing, accent-tinted bubble geometry.
+/// Assistant text uses MarkdownView, with received images in an album below it.
+/// Laid out left to right and mirrored right to left, where the bubble
+/// and its attachments sit on the left.
+final class ChatMessageRow: ListRowView {
     static let horizontalPadding: CGFloat = 20
+    /// The widest a row's content gets: the composer's card at its widest
+    /// (750 pt less its 10 pt gap each side), so text lines up with it. The
+    /// list spans the page's safe area side to side, so the margins beside
+    /// the content still scroll.
     static let readableWidth: CGFloat = 730
 
-    @objc dynamic static func insets(for width: CGFloat) -> UIEdgeInsets {
+    /// A row's insets at `width`: the padding, or more to centre the content
+    /// in the readable width.
+    static func insets(for width: CGFloat) -> UIEdgeInsets {
         let side = max(horizontalPadding, ((width - readableWidth) / 2).rounded(.down))
-        return UIEdgeInsets(top: ChatMarkdownView.blockSpacing / 2, left: side, bottom: ChatMarkdownView.blockSpacing / 2, right: side)
+        return UIEdgeInsets(
+            top: ChatMarkdownView.blockSpacing / 2,
+            left: side,
+            bottom: ChatMarkdownView.blockSpacing / 2,
+            right: side,
+        )
     }
 
+    private static let userContentPadding: CGFloat = 20
     private static let textPadding: CGFloat = 12
+    /// Between the sender line and what it is over.
+    private static let senderSpacing: CGFloat = 4
+
+    private let bubble = MessageAccentGradientView()
+    /// Over a message another conversation's agent sent: which one. A
+    /// label, so VoiceOver reads it before the message.
+    private let senderLabel = UILabel()
+    /// The message this row shows: only a change to it animates, never the
+    /// row taking another message out of the pool.
+    private var shownID: UUID?
+    private let label = TextLabelView()
+    /// The element VoiceOver reads a message by: where the chat's "Your
+    /// Messages" rotor puts the cursor.
+    var spokenElement: UIView { label }
+    private let markdownView = ChatMarkdownView()
+    private var markdownText: String?
+    /// The reply has finished, but its last text is still fading in.
+    private var finishesStreamWhenStill = false
+    private var revealObservation: NSKeyValueObservation?
+    private let attachmentsView = MessageAttachmentsView()
+    /// The line under the message (`MessageFooterView`).
+    private let footer = MessageFooterView()
+    private var showsFooter = false
+    /// Between what the message shows and the line under it.
+    private static let footerSpacing: CGFloat = 4
+    var onCopy: (() -> Void)? {
+        get { footer.onCopy }
+        set { footer.onCopy = newValue }
+    }
+
+    var onRewind: (() -> Void)? {
+        get { footer.onRewind }
+        set { footer.onRewind = newValue }
+    }
+
+    var onMore: (() -> Void)? {
+        get { footer.onMore }
+        set { footer.onMore = newValue }
+    }
+
+    /// Copy said Copied, under this message.
+    func showCopied() {
+        footer.showCopied()
+    }
+    var attachmentHeightLimit: CGFloat = 0 {
+        didSet {
+            if attachmentHeightLimit != oldValue {
+                setNeedsLayout()
+            }
+        }
+    }
+
+    /// The screen's, the one `height(for:…)` was given, rather than the
+    /// row's own traits, which a row not yet in its window may not have:
+    /// the row lays its images out at the height it was measured at.
+    var displayScale: CGFloat = 0 {
+        didSet {
+            if displayScale != oldValue {
+                setNeedsLayout()
+            }
+        }
+    }
+
+    private var attachments: [ComposerAttachment] = []
+    private var isUser = false
     private static let sizingMarkdown = ChatMarkdownView()
     private static let sizingLabel = TextLabelView()
-
-    let contentView = UIView()
-    private let bubble = MessageAccentGradientView()
-    private let senderLabel = UILabel()
-    private let label = TextLabelView()
-    private let markdownView = ChatMarkdownView()
-    private let attachmentsView = MessageAttachmentsView()
-
-    @objc private dynamic var shownID: UUID?
-    @objc private dynamic var markdownText: String?
-    @objc private dynamic var finishesStreamWhenStill = false
-    @objc private dynamic var revealObservation: NSKeyValueObservation?
-    @objc private dynamic var isUser = false
-    private var attachments: [ComposerAttachment] = []
-
-    @objc dynamic var attachmentHeightLimit: CGFloat = 0 {
-        didSet { setNeedsLayout() }
-    }
-
-    @objc dynamic var displayScale: CGFloat = 0 {
-        didSet { setNeedsLayout() }
-    }
-
-    @objc dynamic var onAttachmentLayoutChanged: (() -> Void)?
+    var onAttachmentLayoutChanged: (() -> Void)?
     var onPreview: ((ComposerAttachment) -> Void)?
     var onPreviewImages: (([ComposerAttachment], UUID) -> Void)?
-    var contextMenuProvider: ((CGPoint) -> UIMenu?)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        // Selection handles extend beyond a transcript row.
         clipsToBounds = false
-        contentView.isUserInteractionEnabled = true
-        contentView.addInteraction(UIContextMenuInteraction(delegate: self))
-        addSubview(contentView)
-
         bubble.layer.cornerRadius = 12
         bubble.layer.cornerCurve = .continuous
         bubble.clipsToBounds = true
         bubble.isHidden = true
-        senderLabel.font = .preferredFont(forTextStyle: .footnote)
+        addSubview(bubble)
+        senderLabel.font = Self.senderFont
         senderLabel.adjustsFontForContentSizeCategory = true
         senderLabel.textColor = .secondaryLabel
+        senderLabel.textAlignment = .right
         senderLabel.lineBreakMode = .byTruncatingTail
         senderLabel.isHidden = true
+        addSubview(senderLabel)
         label.isSelectable = true
-        label.delegate = ChatSelectionMenu.delegate
+        label.delegate = self
         label.isAccessibilityElement = true
-        [bubble, senderLabel, label, markdownView, attachmentsView].forEach(contentView.addSubview)
+        addSubview(label)
+        addSubview(markdownView)
         markdownView.linkHandler = { [weak self] link, _, _ in
             let url: URL? = switch link {
             case let .url(value): value
             case let .string(value): URL(string: value)
             }
-            guard let url, !ApelinLinkRouter.open(url, in: self?.window?.windowScene),
-                  ["https", "http"].contains(url.scheme?.lowercased() ?? "") else { return }
-            UIApplication.shared.open(url)
+            guard let url else { return }
+            // an apelin:// link opens its conversation in place
+            if ApelinLinkRouter.open(url, in: self?.window?.windowScene) {
+                return
+            }
+            if ["https", "http"].contains(url.scheme?.lowercased() ?? "") {
+                UIApplication.shared.open(url)
+            }
         }
         attachmentsView.onPreview = { [weak self] item in self?.onPreview?(item) }
         attachmentsView.onPreviewImages = { [weak self] items, selectedID in self?.onPreviewImages?(items, selectedID) }
         attachmentsView.onSizeChange = { [weak self] in self?.onAttachmentLayoutChanged?() }
+        addSubview(attachmentsView)
+        footer.isHidden = true
+        addSubview(footer)
         revealObservation = markdownView.streamLabel.observe(\.isAnimating) { [weak self] _, _ in
+            // Called while the label is still taking its animation down.
             DispatchQueue.main.async { [weak self] in
                 guard let self, finishesStreamWhenStill, !markdownView.streamLabel.isAnimating else { return }
-                finishesStreamWhenStill = false
-                markdownView.isStreaming = false
+                finishStream()
             }
         }
     }
@@ -92,18 +157,11 @@ final class ChatMessageRow: ListRowView, UIContextMenuInteractionDelegate {
 
     override func prepareForReuse() {
         super.prepareForReuse()
-        contextMenuProvider = nil
-        var queue = subviews
-        while !queue.isEmpty {
-            let view = queue.removeFirst()
-            queue.append(contentsOf: view.subviews)
-            (view as? TextLabelView)?.clearSelection()
-        }
+        label.clearSelection()
         label.attributedText = NSAttributedString()
         label.accessibilityLabel = nil
-        label.accessibilityValue = nil
-        [bubble, label, senderLabel].forEach { $0.alpha = 1 }
         bubble.isHidden = true
+        bubble.showsConversationBorder = false
         senderLabel.text = nil
         senderLabel.isHidden = true
         shownID = nil
@@ -117,6 +175,9 @@ final class ChatMessageRow: ListRowView, UIContextMenuInteractionDelegate {
         onAttachmentLayoutChanged = nil
         onPreview = nil
         onPreviewImages = nil
+        footer.reset()
+        footer.isHidden = true
+        showsFooter = false
     }
 
     func show(_ message: ChatMessage, isStreaming: Bool = false) {
@@ -124,227 +185,232 @@ final class ChatMessageRow: ListRowView, UIContextMenuInteractionDelegate {
         isUser = message.role == .user
         label.attributedText = Self.attributedText(message.text)
         label.accessibilityLabel = message.text
+        // A message the run has not taken yet waits faded, and settles in
+        // place once it does.
         let waiting = isUser && message.isQueued
         let alpha: CGFloat = waiting ? 0.5 : 1
-        let applyAlpha = { [self] in [bubble, label, senderLabel].forEach { $0.alpha = alpha } }
-        if bubble.alpha != alpha, isSameMessage, window != nil, !UIAccessibility.isReduceMotionEnabled {
-            UIView.animate(withDuration: 0.25, animations: applyAlpha)
-        } else {
-            applyAlpha()
+        if bubble.alpha != alpha {
+            let fade = { [self] in
+                bubble.alpha = alpha
+                label.alpha = alpha
+            }
+            if isSameMessage, window != nil, !UIAccessibility.isReduceMotionEnabled {
+                UIView.animate(withDuration: 0.25, animations: fade)
+            } else {
+                fade()
+            }
         }
         shownID = message.id
         label.accessibilityValue = waiting ? String(localized: "Waiting to Send") : nil
         bubble.isHidden = !isUser || message.text.isEmpty
+        bubble.showsConversationBorder = isUser && message.sender != nil
         senderLabel.text = isUser ? message.sender : nil
         senderLabel.isHidden = senderLabel.text == nil
-        label.isHidden = !isUser
-        markdownView.isHidden = isUser
+        senderLabel.alpha = alpha
+        label.isHidden = message.role != .user
+        markdownView.isHidden = message.role == .user
         if message.role == .assistant {
             let firstFill = markdownView.streamIdentity != AnyHashable(message.id)
+            if firstFill {
+                finishesStreamWhenStill = false
+            }
             markdownView.streamIdentity = message.id
             let animates = !UIAccessibility.isReduceMotionEnabled
-            finishesStreamWhenStill = !isStreaming && animates && !firstFill && markdownView.isStreaming
-            if !finishesStreamWhenStill {
+            // The update that ends a reply often brings its last chunk too.
+            // Turning streaming off now would show that chunk and the text
+            // still fading at once, so it stays on until the label is still.
+            if !isStreaming, animates, !firstFill, markdownView.isStreaming {
+                finishesStreamWhenStill = true
+            } else {
+                finishesStreamWhenStill = false
                 markdownView.isStreaming = isStreaming && animates
             }
             if firstFill || markdownText != message.text {
-                markdownText = message.text
                 if firstFill || !markdownView.isStreaming {
                     markdownView.setMarkdown(message.text)
                 } else {
                     markdownView.setContent(MarkdownContent(markdown: message.text, theme: markdownView.theme))
                 }
+                markdownText = message.text
             }
             if finishesStreamWhenStill, !markdownView.streamLabel.isAnimating {
-                finishesStreamWhenStill = false
-                markdownView.isStreaming = false
+                finishStream()
             }
         }
         attachments = message.attachments
         attachmentsView.show(attachments, trailing: isUser, animated: isSameMessage)
+        showsFooter = MessageFooterView.shows(message)
+        footer.isHidden = !showsFooter
+        if showsFooter {
+            footer.show(message)
+        }
         setNeedsLayout()
     }
 
-    /// A right click belongs to the row's context menu unless it lands on a text
-    /// selection. Selectable labels otherwise take it: they select the word under
-    /// the pointer and open the system text menu, which hides the row's actions.
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        let view = super.hitTest(point, with: event)
-        guard event?.buttonMask == .secondary,
-              let view,
-              let label = enclosingTextLabel(of: view),
-              !label.selectionContains(point, from: self)
-        else { return view }
-        return contentView
-    }
-
-    private func enclosingTextLabel(of view: UIView) -> TextLabelView? {
-        var current: UIView? = view
-        while let candidate = current, candidate !== self {
-            if let label = candidate as? TextLabelView {
-                return label
-            }
-            current = candidate.superview
-        }
-        return nil
+    private func finishStream() {
+        finishesStreamWhenStill = false
+        markdownView.isStreaming = false
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let insets = Self.insets(for: bounds.width)
-        contentView.frame = CGRect(
-            x: insets.left,
-            y: insets.top,
-            width: max(0, bounds.width - insets.left - insets.right),
-            height: max(0, bounds.height - insets.top - insets.bottom),
-        )
-        let content = contentView.bounds
+        let content = bounds.inset(by: Self.insets(for: bounds.width))
         let hasText = label.attributedText.length > 0
         let available = Self.textWidth(for: bounds.width, user: true)
+        // The label measures itself as `height(for:)` measures it.
         let textSize = isUser && hasText ? label.sizeThatFits(CGSize(width: available, height: 0)) : nil
-        let documentWidth = isUser ? (textSize.map { ceil($0.width) } ?? available) + Self.textPadding * 2 : 350
+        let documentWidth = isUser ? Self.bubbleWidth(textSize: textSize, available: available) : 350
         let attachmentWidth = isUser ? available + Self.textPadding * 2 : content.width
-        attachmentsView.setLimits(documentWidth: documentWidth, previewHeight: attachmentHeightLimit, displayScale: displayScale)
+        attachmentsView.documentWidthLimit = documentWidth
+        attachmentsView.previewHeightLimit = attachmentHeightLimit
+        attachmentsView.displayScale = displayScale
         let attachmentHeight = MessageAttachmentsView.height(
-            for: attachments, width: attachmentWidth,
-            documentWidth: documentWidth, previewHeight: attachmentHeightLimit, displayScale: displayScale,
+            for: attachments,
+            width: attachmentWidth,
+            documentWidthLimit: documentWidth,
+            maximumPreviewHeight: attachmentHeightLimit,
+            displayScale: displayScale,
         )
         let gap = hasText && attachmentHeight > 0 ? ChatMarkdownView.blockSpacing : 0
+        let footerHeight = showsFooter ? MessageFooterView.height + Self.footerSpacing : 0
         if isUser {
             let textHeight = textSize.map { ceil($0.height) + Self.textPadding * 2 } ?? 0
-            let senderLine = ceil(UIFont.preferredFont(forTextStyle: .footnote).lineHeight)
-            senderLabel.textAlignment = contentView.laysOutRightToLeft ? .left : .right
-            senderLabel.frame = CGRect(x: content.minX, y: content.minY, width: content.width, height: senderLine)
-            let top = content.minY + (senderLabel.isHidden ? 0 : senderLine + 4)
-            attachmentsView.frame = contentView.directionalFrame(CGRect(x: content.maxX - attachmentWidth, y: top, width: attachmentWidth, height: attachmentHeight))
-            bubble.frame = contentView.directionalFrame(CGRect(x: content.maxX - documentWidth, y: top + attachmentHeight + gap, width: documentWidth, height: textHeight))
+            let width = documentWidth
+            let senderHeight = senderLabel.isHidden ? 0 : Self.senderHeight
+            // over the bubble, at its trailing edge
+            senderLabel.textAlignment = laysOutRightToLeft ? .left : .right
+            senderLabel.frame = CGRect(
+                x: content.minX,
+                y: content.minY,
+                width: content.width,
+                height: ceil(Self.senderFont.lineHeight),
+            )
+            let top = content.minY + senderHeight
+            attachmentsView.frame = directionalFrame(CGRect(
+                x: content.maxX - attachmentWidth,
+                y: top,
+                width: attachmentWidth,
+                height: attachmentHeight,
+            ))
+            bubble.frame = directionalFrame(CGRect(
+                x: content.maxX - width,
+                y: top + attachmentHeight + gap,
+                width: width,
+                height: textHeight,
+            ))
             label.frame = bubble.frame.insetBy(dx: Self.textPadding, dy: Self.textPadding)
+            if showsFooter {
+                // under the bubble, at its trailing edge
+                let footerWidth = min(footer.contentWidth, content.width)
+                footer.frame = directionalFrame(CGRect(
+                    x: content.maxX - footerWidth,
+                    y: top + attachmentHeight + gap + textHeight + Self.footerSpacing,
+                    width: footerWidth,
+                    height: MessageFooterView.height,
+                ))
+            }
         } else {
-            let textHeight = hasText ? max(0, content.height - attachmentHeight - gap) : 0
+            let textHeight = hasText ? max(0, content.height - attachmentHeight - gap - footerHeight) : 0
             markdownView.frame = CGRect(x: content.minX, y: content.minY, width: content.width, height: textHeight)
             markdownView.trackedScrollView = superview as? UIScrollView
-            attachmentsView.frame = CGRect(x: content.minX, y: content.minY + textHeight + gap, width: content.width, height: attachmentHeight)
+            attachmentsView.frame = CGRect(
+                x: content.minX,
+                y: content.minY + textHeight + gap,
+                width: content.width,
+                height: attachmentHeight,
+            )
+            if showsFooter {
+                // under the reply, at its leading edge
+                let footerWidth = min(footer.contentWidth, content.width)
+                footer.frame = directionalFrame(CGRect(
+                    x: content.minX,
+                    y: content.minY + textHeight + gap + attachmentHeight + Self.footerSpacing,
+                    width: footerWidth,
+                    height: MessageFooterView.height,
+                ))
+            }
         }
     }
 
-    // MARK: - UIContextMenuInteractionDelegate
-
-    func contextMenuInteraction(
-        _: UIContextMenuInteraction,
-        configurationForMenuAtLocation location: CGPoint,
-    ) -> UIContextMenuConfiguration? {
-        guard let menu = contextMenuProvider?(location) else { return nil }
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: { [weak self] in
-            guard let self else { return nil }
-            let size = contentView.bounds.size
-            guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
-                  let snapshot = contentView.snapshotView(afterScreenUpdates: false)
-            else { return nil }
-            let controller = UIViewController()
-            controller.preferredContentSize = CGSize(width: size.width + 16, height: size.height + 16)
-            controller.view.backgroundColor = .pageBackground
-            controller.view.clipsToBounds = true
-            controller.view.addSubview(snapshot)
-            snapshot.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                snapshot.leadingAnchor.constraint(equalTo: controller.view.leadingAnchor, constant: 8),
-                snapshot.trailingAnchor.constraint(equalTo: controller.view.trailingAnchor, constant: -8),
-                snapshot.topAnchor.constraint(equalTo: controller.view.topAnchor, constant: 8),
-                snapshot.heightAnchor.constraint(equalTo: snapshot.widthAnchor, multiplier: size.height / size.width),
-            ])
-            return controller
-        }, actionProvider: { _ in
-            menu
-        })
-    }
-
     static func height(
-        for message: ChatMessage, width: CGFloat, maximumAttachmentHeight: CGFloat, displayScale: CGFloat,
+        for message: ChatMessage,
+        width: CGFloat,
+        maximumAttachmentHeight: CGFloat,
+        displayScale: CGFloat,
     ) -> CGFloat {
         let user = message.role == .user
         let available = textWidth(for: width, user: user)
-        var userTextSize: CGSize?
+        let userTextSize = user && !message.text.isEmpty ? textSize(message.text, width: available) : nil
         let textHeight: CGFloat
         if message.text.isEmpty {
             textHeight = 0
-        } else if user {
-            sizingLabel.attributedText = attributedText(message.text)
-            let size = sizingLabel.sizeThatFits(CGSize(width: available, height: 0))
-            userTextSize = size
-            textHeight = ceil(size.height) + textPadding * 2
+        } else if let userTextSize {
+            textHeight = ceil(userTextSize.height) + textPadding * 2
         } else {
             sizingMarkdown.setMarkdown(message.text)
             textHeight = ceil(sizingMarkdown.boundingSize(for: available).height)
         }
         let insets = Self.insets(for: width)
-        let attachmentWidth = user ? available + textPadding * 2 : max(1, width - insets.left - insets.right)
-        let documentWidth = user ? (userTextSize.map { ceil($0.width) } ?? available) + textPadding * 2 : 350
+        let contentWidth = max(1, width - insets.left - insets.right)
+        let attachmentWidth = user ? available + textPadding * 2 : contentWidth
+        let documentWidth = user ? bubbleWidth(textSize: userTextSize, available: available) : 350
         let attachmentHeight = MessageAttachmentsView.height(
-            for: message.attachments, width: attachmentWidth,
-            documentWidth: documentWidth, previewHeight: maximumAttachmentHeight, displayScale: displayScale,
+            for: message.attachments,
+            width: attachmentWidth,
+            documentWidthLimit: documentWidth,
+            maximumPreviewHeight: maximumAttachmentHeight,
+            displayScale: displayScale,
         )
         let gap = textHeight > 0 && attachmentHeight > 0 ? ChatMarkdownView.blockSpacing : 0
-        let senderHeight = user && message.sender != nil ? ceil(UIFont.preferredFont(forTextStyle: .footnote).lineHeight) + 4 : 0
-        return senderHeight + textHeight + attachmentHeight + gap + insets.top + insets.bottom
+        let senderHeight = user && message.sender != nil ? Self.senderHeight : 0
+        let footerHeight = MessageFooterView.shows(message) ? MessageFooterView.height + footerSpacing : 0
+        return senderHeight + textHeight + attachmentHeight + gap + footerHeight + insets.top + insets.bottom
     }
 
-    @objc private dynamic static func textWidth(for width: CGFloat, user: Bool) -> CGFloat {
+    private static var senderFont: UIFont {
+        .preferredFont(forTextStyle: .footnote)
+    }
+
+    /// The sender line and the space under it.
+    private static var senderHeight: CGFloat {
+        ceil(senderFont.lineHeight) + senderSpacing
+    }
+
+    /// A bubble fits its text; one with no text leaves its attachments the full width.
+    private static func bubbleWidth(textSize: CGSize?, available: CGFloat) -> CGFloat {
+        (textSize.map { ceil($0.width) } ?? available) + textPadding * 2
+    }
+
+    private static func textWidth(for width: CGFloat, user: Bool) -> CGFloat {
         let insets = Self.insets(for: width)
         let available = width - insets.left - insets.right
-        return max(user ? min(800, available - 40) - textPadding * 2 : available, 1)
+        return max(user ? min(800, available - userContentPadding * 2) - textPadding * 2 : available, 1)
     }
 
-    @objc private dynamic static func attributedText(_ text: String) -> NSAttributedString {
-        NSAttributedString(string: text, attributes: [.font: UIFont.preferredFont(forTextStyle: .body), .foregroundColor: UIColor.label])
-    }
-}
-
-/// Accent-tinted vertical gradient backed by `CAGradientLayer` so frame changes do not implicitly animate.
-final class MessageAccentGradientView: UIView {
-    override class var layerClass: AnyClass {
-        CAGradientLayer.self
+    /// Measured by Litext, which draws the text with CoreText and pins its first
+    /// line to the top of the label. TextKit's `boundingRect` gives shorter
+    /// lines wherever a fallback font brings a taller ascent and descent, as
+    /// PingFang does for Chinese, and the text then sat low in its bubble.
+    private static func textSize(_ text: String, width: CGFloat) -> CGSize {
+        sizingLabel.attributedText = attributedText(text)
+        return sizingLabel.sizeThatFits(CGSize(width: width, height: 0))
     }
 
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        let gradient = layer as! CAGradientLayer
-        gradient.startPoint = CGPoint(x: 0.6, y: 0)
-        gradient.endPoint = CGPoint(x: 0.4, y: 1)
-        updateColors()
+    private static func attributedText(_ text: String) -> NSAttributedString {
+        NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: UIColor.label])
     }
 
-    @available(*, unavailable)
-    required init?(coder _: NSCoder) {
-        fatalError("Use init(frame:)")
-    }
-
-    override func tintColorDidChange() {
-        super.tintColorDidChange()
-        updateColors()
-    }
-
-    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
-        super.traitCollectionDidChange(previousTraitCollection)
-        updateColors()
-    }
-
-    @objc private dynamic func updateColors() {
-        let accent = tintColor.resolvedColor(with: traitCollection)
-        (layer as! CAGradientLayer).colors = [accent.withAlphaComponent(0.10).cgColor, accent.withAlphaComponent(0.15).cgColor]
+    private static var font: UIFont {
+        .preferredFont(forTextStyle: .body)
     }
 }
 
-extension TextLabelView {
-    /// Whether `point`, in `view`'s coordinates, lands on the selection this
-    /// label takes part in.
-    ///
-    /// The cells of a Markdown table share one `TextSelectionGroup`, so the
-    /// part of the selection under the point can sit in another cell, and
-    /// clearing any member clears the whole group.
-    func selectionContains(_ point: CGPoint, from view: UIView) -> Bool {
-        let holders = selectionGroup?.selectedSegments.map(\.label) ?? [self]
-        return holders.contains { label in
-            label.selectionContains(label.convert(point, from: view))
-        }
+extension ChatMessageRow: TextLabelViewDelegate {
+    func textLabelView(
+        _ label: TextLabelView,
+        editMenuForSelection selection: NSRange,
+        suggestedActions: [UIMenuElement],
+    ) -> UIMenu? {
+        ChatSelectionMenu.menu(for: label, selection: selection, suggestedActions: suggestedActions)
     }
 }

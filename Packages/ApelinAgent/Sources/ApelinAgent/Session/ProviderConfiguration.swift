@@ -2,21 +2,72 @@ import ApelinProtocol
 import Foundation
 import KWWKAI
 
-/// Model selection for a session. Credentials live in `CredentialSource` keyed by kwwk store ID.
-enum ProviderConfiguration: Sendable, Hashable, Codable {
+/// Which model a session talks to. Credentials are not part of this value:
+/// they come from the session's `CredentialSource`, by kwwk store id.
+public enum ProviderConfiguration: Sendable, Hashable, Codable {
+    /// Anthropic's native Messages API with an API key
+    /// (`anthropic-api-key`), or with an Anthropic OAuth sign-in
+    /// (`anthropic`) when `oauth` is set.
     case anthropic(model: String, oauth: Bool = false)
+    /// Any OpenAI-compatible Chat Completions endpoint. The base URL lives
+    /// with the credential (kwwk's `baseUrl` extra) so an endpoint and its
+    /// key cannot be mismatched.
     case openAICompatible(model: String)
+    /// GitHub Copilot, through kwwk's Copilot provider: kwwk exchanges the
+    /// stored GitHub token for a Copilot session token and routes each model
+    /// to its wire format.
     case githubCopilot(model: String)
+    /// Any other login kwwk stores, by its store id (`openai-codex`,
+    /// `kimi-coding`, `google-api-key`, …), registered by kwwk's own
+    /// `registerStored`, or Apelin's DeepSeek registration. A nil model is
+    /// the provider's own default.
     case stored(storeID: String, model: String?)
+    /// A model already registered on kwwk's `APIRegistry` (tests and
+    /// in-process fakes). Needs no credential.
     case registered(Model)
 
     var storeID: String? {
         switch self {
-        case let .anthropic(_, oauth): oauth ? CredentialProviderID.anthropicOAuth : CredentialProviderID.anthropicAPIKey
+        case let .anthropic(_, oauth):
+            oauth ? CredentialProviderID.anthropicOAuth : CredentialProviderID.anthropicAPIKey
         case .openAICompatible: CredentialProviderID.openAICompatible
         case .githubCopilot: CredentialProviderID.githubCopilot
         case let .stored(storeID, _): storeID
         case .registered: nil
+        }
+    }
+
+    /// Converts the protocol's provider choice for an auxiliary operation.
+    /// Auxiliary defaults always carry a concrete model identifier.
+    public static func auxiliary(provider: AgentProvider, model: String) -> Self {
+        switch provider {
+        case .githubCopilot: .githubCopilot(model: model)
+        case .anthropic: .anthropic(model: model, oauth: false)
+        case .anthropicOAuth: .anthropic(model: model, oauth: true)
+        case .openAICompatible: .openAICompatible(model: model)
+        case .openAICodex: .stored(storeID: "openai-codex", model: model)
+        case .cursor: .stored(storeID: "cursor", model: model)
+        case .devin: .stored(storeID: "devin", model: model)
+        case .kiro: .stored(storeID: "kiro", model: model)
+        case .antigravity: .stored(storeID: "antigravity", model: model)
+        case .qoder: .stored(storeID: "qoder", model: model)
+        case .qoderCN: .stored(storeID: "qoder-cn", model: model)
+        case .workBuddy: .stored(storeID: "workbuddy", model: model)
+        case .workBuddyAI: .stored(storeID: "workbuddy-ai", model: model)
+        case .trae: .stored(storeID: TraeSite.china.id, model: model)
+        case .traeIntl: .stored(storeID: TraeSite.international.id, model: model)
+        case .raccoon: .stored(storeID: RaccoonOAuth.providerId, model: model)
+        case .kimiCoding: .stored(storeID: "kimi-coding", model: model)
+        case .kimiCodingGlobal: .stored(storeID: "kimi-coding-ai", model: model)
+        case .xai: .stored(storeID: "xai", model: model)
+        case .zai: .stored(storeID: "zai", model: model)
+        case .zaiCodingCN: .stored(storeID: "zai-coding-cn", model: model)
+        case .openRouter: .stored(storeID: "openrouter", model: model)
+        case .openAI: .stored(storeID: "openai-api-key", model: model)
+        case .google: .stored(storeID: "google-api-key", model: model)
+        case .deepSeek: .stored(storeID: "deepseek-api-key", model: model)
+        case .openCodeGo: .stored(storeID: "opencode-go", model: model)
+        case .openCodeZen: .stored(storeID: "opencode", model: model)
         }
     }
 
@@ -29,265 +80,107 @@ enum ProviderConfiguration: Sendable, Hashable, Codable {
     }
 }
 
-enum ProviderResolutionError: Error, Equatable, LocalizedError {
+public enum ProviderResolutionError: Error, Equatable, LocalizedError {
+    /// No credential for this provider; the session waits for the app to
+    /// deliver or sign in again. Nothing is read from the environment.
     case missingCredentials(String)
-    case unresolved(message: String, reason: ApelinError.Reason?)
 
-    var errorDescription: String? {
+    public var errorDescription: String? {
         switch self {
         case let .missingCredentials(id): "No saved sign-in for \(id). Sign in again in Apelin."
-        case let .unresolved(message, _): message
         }
     }
 }
 
-struct ResolvedProvider: Sendable {
-    var model: Model
-    var authResolver: (@Sendable (Model, String?) async throws -> ResolvedProviderAuth?)?
-    var credentials: OAuthCredentials?
-}
+public struct ResolvedProvider: Sendable {
+    public var model: Model
+    public var authResolver: (@Sendable (Model, String?) async throws -> ResolvedProviderAuth?)?
+    /// The stored sign-in it was resolved from; nil for one that needs none.
+    public var credentials: OAuthCredentials?
 
-enum ProviderResolver {
-    /// Bounds token exchange/renewal so an unresponsive provider does not stall open for kwwk's 5-minute default.
-    static let exchangeWait: Duration = .seconds(20)
-
-    static func resolve(_ configuration: ProviderConfiguration, credentials: any CredentialSource, network: NetworkPath = .system, wait: Duration = exchangeWait, roster: WorkBuddyRoster = .shared) async throws -> ResolvedProvider {
-        let stored = try await storedCredentials(configuration, in: credentials)
-        guard let storeID = configuration.storeID else {
-            guard case let .registered(model) = configuration else { preconditionFailure("unreachable") }
-            return ResolvedProvider(model: model, authResolver: nil)
-        }
-        // In-memory refreshers only; Kimi's identity avoids reading ~/.kwwk.
-        let manager = OAuthManager(source: credentials, providers: KimiIdentity.refreshers())
-        let modelID = configuration.modelID
-        let resolved: ResolvedAuth?
-        do {
-            resolved = try await Deadline.within(wait) { try await ProviderRegistration.resolve(storeID: storeID, manager: manager, modelOverride: modelID) }
-        } catch is Deadline.Exceeded {
-            throw ProviderResolutionError.unresolved(message: "The model provider did not answer in time.", reason: network.isSatisfied() ? .timeout : .offline)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw ProviderResolutionError.unresolved(message: ErrorDescription.localized(error.localizedDescription), reason: FailureReason.of(error, hasRoute: network.isSatisfied()))
-        }
-        guard let resolved else { throw ProviderResolutionError.missingCredentials(storeID) }
-        var model = resolved.model
-        if let site = WorkBuddySite.site(id: storeID), let fresh = try? await credentials.credentials(for: storeID),
-           let live = await roster.model(model.id, site: site, credentials: fresh)
-        {
-            model = live
-        }
-        return ResolvedProvider(model: model, authResolver: resolved.authResolver, credentials: stored)
-    }
-
-    static func storedCredentials(_ configuration: ProviderConfiguration, in credentials: any CredentialSource) async throws -> OAuthCredentials? {
-        guard let storeID = configuration.storeID else { return nil }
-        guard let stored = try await credentials.credentials(for: storeID) else { throw ProviderResolutionError.missingCredentials(storeID) }
-        return stored
+    public init(
+        model: Model,
+        authResolver: (@Sendable (Model, String?) async throws -> ResolvedProviderAuth?)?,
+        credentials: OAuthCredentials? = nil,
+    ) {
+        self.model = model
+        self.authResolver = authResolver
+        self.credentials = credentials
     }
 }
 
-/// WorkBuddy's live models per sign-in, kept ten minutes. kwwk resolves a session against its bundled rows, which
-/// give most of these models no levels, so the level picked in the composer would be dropped on the way out (#121).
-final class WorkBuddyRoster: @unchecked Sendable {
-    typealias Fetch = @Sendable (WorkBuddySite, OAuthCredentials) async throws -> [Model]
-
-    static let shared = WorkBuddyRoster()
-    static let lifetime: TimeInterval = 10 * 60
-    /// A gate that does not answer leaves the bundled row rather than holding up the chat.
-    static let wait: Duration = .seconds(5)
-
-    private let lock = NSLock()
-    private var entries: [String: (models: [Model], at: Date)] = [:]
-    private let read: Fetch
-
-    init(read: @escaping Fetch = { try await WorkBuddyModels.fetch(site: $0, credentials: $1).map(\.model) }) {
-        self.read = read
-    }
-
-    /// The models a fetch read in the last ten minutes, without a request.
-    func kept(for storeID: String) -> [Model]? {
-        lock.withLock { entries[storeID].flatMap { Date().timeIntervalSince($0.at) < Self.lifetime ? $0.models : nil } }
-    }
-
-    func fetch(site: WorkBuddySite, credentials: OAuthCredentials) async throws -> [Model] {
-        let models = try await read(site, credentials)
-        if !models.isEmpty {
-            lock.withLock { entries[site.id] = (models, Date()) }
+public enum ProviderResolver {
+    /// What the app's model settings override on the model's own record. A
+    /// figure that is not positive leaves the record's alone; a switch that is
+    /// absent leaves what the catalogs read; `followsCatalog` is decided when
+    /// the provider is registered (`ModelResolver.resolving`), before this.
+    public static func applying(_ parameters: AgentModelParameters, to model: Model) -> Model {
+        var model = model
+        if let window = parameters.contextWindow, window > 0 {
+            model.contextWindow = window
         }
-        return models
-    }
-
-    /// The live row of `id`, from the last list read when the gate does not answer now.
-    func model(_ id: String, site: WorkBuddySite, credentials: OAuthCredentials) async -> Model? {
-        var models = kept(for: site.id)
-        if models == nil {
-            models = try? await Deadline.within(Self.wait) { try await self.fetch(site: site, credentials: credentials) }
+        if let tokens = parameters.maxTokens, tokens > 0 {
+            model.maxTokens = tokens
         }
-        return (models ?? lock.withLock { entries[site.id]?.models })?.first { $0.id == id }
-    }
-}
-
-/// Shared provider registration for account verification and sessions (adds DeepSeek & numbered OpenAI-compatible endpoints).
-enum ProviderRegistration {
-    static func resolve(storeID: String, manager: OAuthManager, modelOverride: String? = nil) async throws -> ResolvedAuth? {
-        guard let credentials = try await manager.credentials(for: storeID) else { return nil }
-        if storeID == CredentialProviderID.deepSeek {
-            let id = modelOverride ?? DeepSeekProvider.extra("defaultModel", in: credentials) ?? DeepSeekProvider.defaultModel
-            let base = DeepSeekProvider.extra("baseUrl", in: credentials) ?? DeepSeekProvider.baseURL
-            let model = DeepSeekProvider.applyingCatalog(to: Model(id: id, api: "openai-completions", provider: "deepseek", baseURL: base))
-            await APIRegistry.shared.register(OpenAICompletionsProvider(), scope: model.provider)
-            return ResolvedAuth(model: model, modelLabel: "\(model.name) from DeepSeek", authResolver: { _, _ in ResolvedProviderAuth(token: credentials.access, scheme: .bearer) })
+        if let acceptsImages = parameters.acceptsImages {
+            model.input = acceptsImages ? [.text, .image] : [.text]
         }
-        if CredentialProviderID.isOpenAICompatible(storeID), openAICompatibleAPI(in: credentials) == .responses {
-            return try await registerOpenAICompatibleResponses(credentials: credentials, modelOverride: modelOverride)
+        if let reasoning = parameters.reasoning {
+            model.reasoning = reasoning
         }
-        let registered: ResolvedAuth? = if CredentialProviderID.endpointNumber(storeID) != nil {
-            // Register numbered endpoints through kwwk's single openai-compatible slot; bind key below.
-            try await registerStored(
-                storeId: CredentialProviderID.openAICompatible,
-                manager: OAuthManager(source: DeliveredCredentialSource([CredentialProviderID.openAICompatible: credentials])),
-                modelOverride: modelOverride,
-            )
-        } else {
-            try await registerStored(storeId: storeID, manager: manager, modelOverride: modelOverride)
-        }
-        guard let resolved = registered else { return nil }
-        guard CredentialProviderID.isOpenAICompatible(storeID) else { return resolved }
-        // Bind the key per resolution so concurrent verifications cannot clobber the shared transport's key.
-        return ResolvedAuth(
-            model: DeepSeekProvider.isOfficial(credentials) ? DeepSeekProvider.applyingCatalog(to: resolved.model) : resolved.model,
-            modelLabel: resolved.modelLabel,
-            authResolver: { _, _ in ResolvedProviderAuth(token: credentials.access, scheme: .bearer) },
-            providerSlots: resolved.providerSlots,
-            authResolvers: resolved.authResolvers,
-        )
-    }
-
-    static func openAICompatibleAPI(in credentials: OAuthCredentials) -> AgentOpenAICompatibleAPI {
-        guard let raw = DeepSeekProvider.extra(AgentSignInField.apiFormat.rawValue, in: credentials),
-              let format = AgentOpenAICompatibleAPI(rawValue: raw)
-        else { return .chatCompletions }
-        return format
-    }
-
-    static func responsesURL(baseURL: String, fallback: URL) -> URL {
-        var base = baseURL.isEmpty ? fallback.absoluteString : baseURL
-        while base.hasSuffix("/") {
-            base.removeLast()
-        }
-        let path = URLComponents(string: base)?.path ?? ""
-        let lastSegment = path.split(separator: "/").last ?? ""
-        if lastSegment == "responses" {
-            return URL(string: base) ?? fallback.appendingPathComponent("v1/responses")
-        }
-        let alreadyVersioned = lastSegment.count > 1
-            && lastSegment.first == "v"
-            && lastSegment.dropFirst().allSatisfy { $0.isASCII && $0.isNumber }
-        let target = alreadyVersioned ? "\(base)/responses" : "\(base)/v1/responses"
-        return URL(string: target) ?? fallback.appendingPathComponent("v1/responses")
-    }
-
-    private static func registerOpenAICompatibleResponses(
-        credentials: OAuthCredentials,
-        modelOverride: String?,
-    ) async throws -> ResolvedAuth {
-        guard let baseURL = DeepSeekProvider.extra(AgentSignInField.baseURL.rawValue, in: credentials) else {
-            throw AuthResolveError.unsupportedProvider("openai-compatible (missing baseUrl)")
-        }
-        guard let modelID = modelOverride ?? DeepSeekProvider.extra(AgentSignInField.defaultModel.rawValue, in: credentials),
-              !modelID.isEmpty
-        else {
-            throw AuthResolveError.unsupportedProvider("openai-compatible (missing defaultModel)")
-        }
-        await APIRegistry.shared.register(
-            OpenAIResponsesProvider(
-                api: "openai-responses",
-                webSocketClient: nil,
-                urlBuilder: { model, _, fallback in
-                    Self.responsesURL(baseURL: model.baseURL, fallback: fallback)
-                },
-            ),
-            scope: CredentialProviderID.openAICompatible,
-        )
-        var compat = compatExtra(credentials, "compat") ?? ModelCompat()
-        if compat.maxImagesPerRequest == nil {
-            compat.maxImagesPerRequest = 90
-        }
-        let baseModel = Model(
-            id: modelID,
-            name: modelID,
-            api: "openai-responses",
-            provider: CredentialProviderID.openAICompatible,
-            baseURL: baseURL,
-            reasoning: boolExtra(credentials, "reasoning") ?? false,
-            input: inputExtra(credentials) ?? [.text, .image],
-            contextWindow: intExtra(credentials, "contextWindow") ?? 131_072,
-            maxTokens: intExtra(credentials, "maxTokens") ?? 32000,
-            compat: compat,
-        )
-        let model = DeepSeekProvider.isOfficial(credentials) ? DeepSeekProvider.applyingCatalog(to: baseModel) : baseModel
-        return ResolvedAuth(
-            model: model,
-            modelLabel: "\(modelID) from \(baseURL)",
-            authResolver: { _, _ in ResolvedProviderAuth(token: credentials.access, scheme: .bearer) },
-        )
-    }
-
-    private static func boolExtra(_ credentials: OAuthCredentials, _ key: String) -> Bool? {
-        guard case let .bool(value)? = credentials.extras[key] else { return nil }
-        return value
-    }
-
-    private static func intExtra(_ credentials: OAuthCredentials, _ key: String) -> Int? {
-        guard case let .int(value)? = credentials.extras[key], value > 0 else { return nil }
-        return value
-    }
-
-    private static func inputExtra(_ credentials: OAuthCredentials) -> [InputModality]? {
-        if case let .array(items)? = credentials.extras["input"] {
-            let parsed = items.compactMap { item -> InputModality? in
-                guard case let .string(raw) = item else { return nil }
-                return InputModality(rawValue: raw)
-            }
-            return parsed.isEmpty ? [.text] : parsed
-        }
-        if let imageInput = boolExtra(credentials, "imageInput") {
-            return imageInput ? [.text, .image] : [.text]
-        }
-        return nil
-    }
-
-    private static func compatExtra(_ credentials: OAuthCredentials, _ key: String) -> ModelCompat? {
-        guard let raw = credentials.extras[key],
-              let data = try? JSONEncoder().encode(raw)
-        else { return nil }
-        return try? JSONDecoder().decode(ModelCompat.self, from: data)
-    }
-}
-
-enum DeepSeekProvider {
-    static let baseURL = "https://api.deepseek.com"
-    static let defaultModel = "deepseek-flash"
-
-    static func isOfficial(_ credentials: OAuthCredentials) -> Bool {
-        extra("baseUrl", in: credentials).flatMap { URLComponents(string: $0)?.host?.lowercased() } == "api.deepseek.com"
-    }
-
-    /// Inherits Flash catalog capabilities for documented aliases while preserving the original wire ID and transport fields.
-    static func applyingCatalog(to original: Model) -> Model {
-        let catalogID = ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp"].contains(original.id) ? defaultModel : original.id
-        guard var model = ModelsCatalog.model(provider: "deepseek", id: catalogID) else { return original }
-        model.id = original.id
-        model.api = original.api
-        model.provider = original.provider
-        model.baseURL = original.baseURL
-        model.headers = original.headers
         return model
     }
 
-    static func extra(_ key: String, in credentials: OAuthCredentials) -> String? {
-        guard case let .string(value)? = credentials.extras[key], !value.isEmpty else { return nil }
-        return value
+    /// Registers the provider on kwwk's registry from `credentials`, with
+    /// the same model capabilities used when verifying the account.
+    public static func resolve(
+        _ configuration: ProviderConfiguration,
+        credentials: any CredentialSource,
+        modelParameters: AgentModelParameters? = nil,
+        diagnostic: @Sendable (String) -> Void = { _ in },
+    ) async throws -> ResolvedProvider {
+        let reading = Date()
+        let stored = try await storedCredentials(configuration, in: credentials)
+        diagnostic("provider credentials read in \(elapsed(since: reading))")
+        guard let storeID = configuration.storeID else {
+            if case let .registered(model) = configuration {
+                return ResolvedProvider(model: model, authResolver: nil)
+            }
+            preconditionFailure("unreachable")
+        }
+        // OAuthManager(source:) keeps refreshed tokens in its own memory and
+        // never writes them anywhere. Only this account's refresher is made;
+        // API keys need none, and Kimi's identity never reaches for ~/.kwwk.
+        let preparing = Date()
+        let manager = OAuthManager(source: credentials, providers: KimiIdentity.refreshers(for: storeID))
+        diagnostic("provider refreshers prepared in \(elapsed(since: preparing))")
+        let registering = Date()
+        guard let resolved = try await ProviderRegistration.resolve(
+            storeID: storeID,
+            manager: manager,
+            modelOverride: configuration.modelID,
+            parameters: modelParameters,
+        ) else {
+            throw ProviderResolutionError.missingCredentials(storeID)
+        }
+        diagnostic("provider registered in \(elapsed(since: registering))")
+        return ResolvedProvider(model: resolved.model, authResolver: resolved.authResolver, credentials: stored)
+    }
+
+    private static func elapsed(since start: Date) -> String {
+        "\(Int(Date().timeIntervalSince(start) * 1000)) ms"
+    }
+
+    /// The stored sign-in `configuration` needs, nil for one that needs
+    /// none; missing, it is an error.
+    static func storedCredentials(
+        _ configuration: ProviderConfiguration,
+        in credentials: any CredentialSource,
+    ) async throws -> OAuthCredentials? {
+        guard let storeID = configuration.storeID else { return nil }
+        guard let stored = try await credentials.credentials(for: storeID) else {
+            throw ProviderResolutionError.missingCredentials(storeID)
+        }
+        return stored
     }
 }

@@ -1,110 +1,186 @@
 import ApelinCore
-import ApelinDebian
 import ApelinProject
 import ApelinProtocol
 import Foundation
 
-extension Bootstrap {
-    init(_ bootstrap: BuildBootstrap) {
-        self = bootstrap == .roothide ? .roothide : .rootless
-    }
-
-    static func resolve(installRoot: String, home: String) -> Bootstrap {
-        Bootstrap(BuildBootstrap.resolve(installRoot: installRoot, home: home))
-    }
-
-    var layout: PackageLayout {
-        self == .rootless ? .rootless : .roothide
-    }
-}
-
-extension ProjectStore {
-    func workDirectory(projectID: String, buildID: String) -> URL {
-        buildsDirectory.appendingPathComponent(projectID, isDirectory: true).appendingPathComponent(buildID, isDirectory: true)
+/// Which layout this device's bootstrap is (`BuildBootstrap.resolve`, the
+/// rule the agent's system prompt reads too), as the project document
+/// spells it.
+public enum BootstrapResolution {
+    public static func bootstrap(installRoot: String, home: String) -> Bootstrap {
+        switch BuildBootstrap.resolve(installRoot: installRoot, home: home) {
+        case .roothide: .roothide
+        case .rootless: .rootless
+        }
     }
 }
 
 /// Everything one build needs, resolved before the first tool runs.
-struct BuildInputs: Sendable {
-    var buildID: String
-    var projectRoot: URL
-    var project: ProjectDocument
-    var configuration: ConfigurationName
-    var bootstrap: Bootstrap
-    var toolchain: RegisteredToolchain
-    var sdk: RegisteredSDK
-    var catalog: ExtensionCatalog
-    var workDirectory: URL
-    var installRoot: String
-    var home: String
-    var timestamp: Int64 = .init(Date().timeIntervalSince1970)
-    /// `sha256:` of each file the checked descriptions name; nil before check. Re-reads must match these bytes.
-    var checkedFiles: [String: String]?
-    /// Build digest approved under Confirm; the check must match it before any step runs.
-    var approvedBuildDigest: String?
+public struct BuildInputs: Sendable {
+    /// Unique per build; `APELIN_BUILD_ID`, the marker `apelin_package_confirm_loaded`
+    /// matches, and the artifact's ID. The session host's task ID.
+    public var buildID: String
+    public var projectRoot: URL
+    public var project: ProjectDocument
+    public var configuration: ConfigurationName
+    public var bootstrap: Bootstrap
+    public var toolchain: RegisteredToolchain
+    public var sdk: RegisteredSDK
+    public var catalog: ExtensionCatalog
+    /// `Builds/<projectID>/<buildID>/`, outside the project.
+    public var workDirectory: URL
+    /// The install root `hello` answered, for script interpreters and the
+    /// paths the installed package will have.
+    public var installRoot: String
+    /// HOME for the tools.
+    public var home: String
+    /// Seconds since 1970 for every archive member: the build's start.
+    public var timestamp: Int64
+    /// `sha256:` of each file the checked build and packaging descriptions
+    /// name, as the check read it; nil before a check. A file the build reads
+    /// again must still be those bytes, so the artifact's digests describe
+    /// what it was built and packaged from.
+    public var checkedFiles: [String: String]?
+    /// The build digest the session host approved under Confirm; the check
+    /// must find this one, or the build stops before any step runs.
+    public var approvedBuildDigest: String?
 
+    public init(
+        buildID: String,
+        projectRoot: URL,
+        project: ProjectDocument,
+        configuration: ConfigurationName,
+        bootstrap: Bootstrap,
+        toolchain: RegisteredToolchain,
+        sdk: RegisteredSDK,
+        catalog: ExtensionCatalog,
+        workDirectory: URL,
+        installRoot: String,
+        home: String,
+        timestamp: Int64 = Int64(Date().timeIntervalSince1970),
+    ) {
+        self.buildID = buildID
+        self.projectRoot = projectRoot
+        self.project = project
+        self.configuration = configuration
+        self.bootstrap = bootstrap
+        self.toolchain = toolchain
+        self.sdk = sdk
+        self.catalog = catalog
+        self.workDirectory = workDirectory
+        self.installRoot = installRoot
+        self.home = home
+        self.timestamp = timestamp
+    }
+
+    /// A project file the descriptions name, refused unless it is the bytes
+    /// the check digested.
     func readChecked(_ path: String) throws -> Data {
         let data = try ProjectFiles.read(path, in: projectRoot)
-        guard checkedFiles == nil || checkedFiles?[path] == CanonicalJSON.sha256Tag(data) else {
+        if let checkedFiles, checkedFiles[path] != CanonicalJSON.sha256Tag(data) {
             throw BuildFailure("\(path) changed after the project check; build again")
         }
         return data
     }
 
-    static func resolve(buildID: String, projectID: String, configuration: ConfigurationName, store: ProjectStore, catalog: ExtensionCatalog, registry: EnvironmentRegistry, installRoot: String, home: String, bootstrap: Bootstrap? = nil) throws -> BuildInputs {
+    /// Resolves a project for one build: the project by ID, its toolchain
+    /// and SDK by the IDs it is bound to (and the digests it bound), the
+    /// bootstrap this device is.
+    public static func resolve(
+        buildID: String,
+        projectID: String,
+        configuration: ConfigurationName,
+        store: ProjectStore,
+        catalog: ExtensionCatalog,
+        registry: EnvironmentRegistry,
+        installRoot: String,
+        home: String,
+        bootstrap: Bootstrap? = nil,
+    ) throws -> BuildInputs {
         let located = try store.locate(projectID)
         let project = located.project
-        func require<T>(_ found: T?, kind: String, binding: ProjectDocument.Binding, digest: (T) -> String) throws -> T {
-            guard let found else { throw ApelinError(.notFound, "\(kind) \(binding.id) is not registered") }
-            guard digest(found) == binding.digest else { throw ApelinError(.conflict, "\(kind) \(binding.id) was registered again with other contents; rebind the project") }
-            return found
+        guard let toolchain = try registry.toolchain(project.environment.toolchain.id) else {
+            throw ApelinError(.notFound, "toolchain \(project.environment.toolchain.id) is not registered")
         }
-        let toolchain = try require(registry.toolchain(project.environment.toolchain.id), kind: "toolchain", binding: project.environment.toolchain, digest: \.digest)
-        let sdk = try require(registry.sdk(project.environment.sdk.id), kind: "SDK", binding: project.environment.sdk, digest: \.digest)
-        let target = bootstrap ?? .resolve(installRoot: installRoot, home: home)
+        guard toolchain.digest == project.environment.toolchain.digest else {
+            throw ApelinError(
+                .conflict,
+                "toolchain \(toolchain.id) was registered again with other contents; rebind the project",
+            )
+        }
+        guard let sdk = try registry.sdk(project.environment.sdk.id) else {
+            throw ApelinError(.notFound, "SDK \(project.environment.sdk.id) is not registered")
+        }
+        guard sdk.digest == project.environment.sdk.digest else {
+            throw ApelinError(.conflict, "SDK \(sdk.id) was registered again with other contents; rebind the project")
+        }
+        let target = bootstrap ?? BootstrapResolution.bootstrap(installRoot: installRoot, home: home)
         guard project.architectures[target] != nil else {
-            throw ApelinError(.badRequest, "the project does not build for \(target.rawValue), which was requested; add \(target.rawValue) to the project's architectures")
+            throw ApelinError(
+                .badRequest,
+                "the project does not build for \(target.rawValue), which was requested; add \(target.rawValue) to the project's architectures",
+            )
         }
-        return BuildInputs(buildID: buildID, projectRoot: located.root, project: project, configuration: configuration, bootstrap: target, toolchain: toolchain, sdk: sdk, catalog: catalog, workDirectory: store.workDirectory(projectID: projectID, buildID: buildID), installRoot: installRoot, home: home)
+        let work = BuildLayout.work(inBuilds: store.buildsDirectory, projectID: projectID, buildID: buildID)
+        return BuildInputs(
+            buildID: buildID,
+            projectRoot: located.root,
+            project: project,
+            configuration: configuration,
+            bootstrap: target,
+            toolchain: toolchain,
+            sdk: sdk,
+            catalog: catalog,
+            workDirectory: work,
+            installRoot: installRoot,
+            home: home,
+        )
     }
 }
 
-protocol BuildReporter: Sendable {
+/// Where a build reports as it goes. apelin-build turns these into task
+/// events; a test collects them.
+public protocol BuildReporter: Sendable {
     func stage(_ name: String, product: String?)
     func log(_ line: String)
     func diagnostic(_ diagnostic: ProjectDiagnostic)
 }
 
-struct BuildProducts: Codable, Sendable, Equatable {
-    struct Product: Codable, Sendable, Equatable {
-        var id: String
-        var type: ProductType
-        var path: String
-        var executable: String
-        var digest: String
-        var uuids: [String: String]
+/// What a finished build made, before packaging.
+public struct BuildProducts: Codable, Sendable, Equatable {
+    public struct Product: Codable, Sendable, Equatable {
+        public var id: String
+        public var type: ProductType
+        /// The signed Mach-O, or the `.app`/`.appex`/`.bundle` directory.
+        public var path: String
+        /// The signed Mach-O itself (inside the bundle for app, appex and bundle).
+        public var executable: String
+        /// SHA-256 of `executable`.
+        public var digest: String
+        /// Architecture → LC_UUID.
+        public var uuids: [String: String]
     }
 
-    struct DSYM: Codable, Sendable, Equatable {
-        var product: String
-        var path: String
-        var uuids: [String: String]
+    public struct DSYM: Codable, Sendable, Equatable {
+        public var product: String
+        public var path: String
+        public var uuids: [String: String]
     }
 
-    var products: [Product]
-    var dsyms: [DSYM]
-    var log: String
+    public var products: [Product]
+    public var dsyms: [DSYM]
+    public var log: String
 
-    func product(_ id: String) -> Product? {
+    public func product(_ id: String) -> Product? {
         products.first { $0.id == id }
     }
 }
 
-struct BuildFailure: Error, CustomStringConvertible, Sendable {
-    var description: String
-    var diagnostics: [ProjectDiagnostic]
+public struct BuildFailure: Error, CustomStringConvertible, Sendable {
+    public var description: String
+    public var diagnostics: [ProjectDiagnostic]
 
-    init(_ description: String, diagnostics: [ProjectDiagnostic] = []) {
+    public init(_ description: String, diagnostics: [ProjectDiagnostic] = []) {
         self.description = description
         self.diagnostics = diagnostics
     }

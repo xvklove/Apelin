@@ -1,237 +1,272 @@
+// Lakr233's Inhouse Code, from FlowDown.
+// I CAN DO WHAT THE FUCK I WANT.
+
+import Combine
 import UIKit
 
-class ComposerInputView: ComposerSectionView, UITextViewDelegate {
+/// The composer's text band: the text, with the wand and the expand at its
+/// right end on the first row, above the row under it that carries what goes
+/// out. The band is as tall as the text, from one line to `maxTextEditorHeight`;
+/// past that the text scrolls inside it and Expand stays at its corner. Right
+/// to left, the band is mirrored.
+class ComposerInputView: ComposerSectionView {
+    let font = UIFont.preferredFont(forTextStyle: .body)
+    let textHeight: CurrentValueSubject<CGFloat, Never> = .init(0)
+    let maxTextEditorHeight: CGFloat = ComposerMetrics.Input.maxHeight
+
+    let elementClipper = UIView()
+
     let textView = TextEditorView()
-    private let font = UIFont.preferredFont(forTextStyle: .body)
-    private let maxTextHeight: CGFloat = 200
-    private let spacing: CGFloat = 10
-    private let iconSide: CGFloat = 30
-    private let placeholderLabel = UILabel()
+    let placeholderLabel = UILabel()
+    /// The tips the empty box shows in place of a placeholder, rolled under
+    /// the label every few seconds. Made in `initializeViews`.
+    private var tipRoller: ComposerTipRoller?
+    /// Whether the placeholder is the thing the band is showing, as the text
+    /// last decided. Kept because a roll animates the label's own alpha, and
+    /// a layout pass must not cut that animation short.
+    private var showsPlaceholder = true
+    /// Rewrites the draft, beside the text's end on the band's own row:
+    /// visible while there is something to rewrite and no run to interrupt.
+    let rewriteButton = ComposerRewriteButton()
 
-    @objc private dynamic lazy var cameraButton = ComposerButton.icon("ComposerCamera", label: String(localized: "Camera")) { [weak self] in self?.onImport?(.camera) }
-    @objc private dynamic lazy var moreButton = ComposerButton.icon("ComposerMore", label: String(localized: "More")) { [weak self] in self?.onMore?() }
-    @objc private dynamic lazy var sendButton = ComposerButton.icon("ComposerSend", label: String(localized: "Send")) { [weak self] in self?.onSubmit?() }
+    let inset: UIEdgeInsets = ComposerMetrics.Input.inset
+    let iconSpacing: CGFloat = ComposerMetrics.Input.iconSpacing
+    let iconSize = CGSize(
+        width: ComposerMetrics.Input.iconSize,
+        height: ComposerMetrics.Input.iconSize,
+    )
 
-    private enum LayoutStatus { case standard, preFocusText, editingText }
+    weak var delegate: Delegate?
 
-    private var layoutStatus: LayoutStatus = .standard {
+    /// The import panel is open, as the row below draws its plus.
+    private(set) var showsPanelOpen = false
+
+    var hasAttachments = false {
         didSet {
-            guard oldValue != layoutStatus else { return }
+            if hasAttachments != oldValue {
+                switchToRequiredStatus()
+            }
+        }
+    }
+
+    /// A run is going: the send button becomes the run's stop while nothing is
+    /// typed, and keeps sending (a message that waits its turn) while there is.
+    var isBusy = false {
+        didSet {
+            guard isBusy != oldValue else { return }
+            updateSendButton()
+            // The wand leaves while a run is going, as it does when the draft
+            // empties: the frame it leaves behind is laid out again.
             setNeedsLayout()
         }
     }
 
-    var onImport: ((ComposerImportAction) -> Void)?
-    @objc dynamic var onMore: (() -> Void)?
-    @objc dynamic var onBeginEditing: (() -> Void)?
-    @objc dynamic var onSubmit: (() -> Void)?
-    @objc dynamic var onTextChanged: ((String) -> Void)?
-    @objc dynamic var onRecallLastMessage: (() -> Void)?
-
-    @objc dynamic var hasAttachments = false {
+    /// Something would be sent: typed text or an attachment. What decides
+    /// whether the send button draws as able.
+    var hasContent: Bool = false {
         didSet {
-            guard hasAttachments != oldValue else { return }
-            switchToRequiredStatus()
+            guard hasContent != oldValue else { return }
+            updateSendButton()
+            setNeedsLayout()
         }
     }
 
-    @objc private dynamic var textHeight: CGFloat = 0
-    @objc private dynamic var lastMeasuredWidth: CGFloat = 0
+    /// The import panel is open: the plus draws as a close, so the same tap
+    /// that opened it folds it away. The button lives on the row below, which
+    /// the composer tells; nothing here draws it any more.
+    func showPanelState(_ open: Bool) {
+        showsPanelOpen = open
+    }
 
-    @objc override dynamic func initializeViews() {
+    /// Something in the transcript is open — a turn's process, a thought, a
+    /// call — so the box leads with the tip about folding it back. Led once
+    /// per opening, not on every layout.
+    var showsExpandedProcess = false {
+        didSet {
+            guard showsExpandedProcess, !oldValue else { return }
+            tipRoller?.lead(ComposerTips.collapseHint)
+        }
+    }
+
+    /// The placeholder is a tip now, and it rolls while the box is empty. What
+    /// a send means right now — a message, or one that waits its turn — is
+    /// drawn on the send button, so this line is free to teach.
+    func updatePlaceholder() {
+        refreshTipRotation()
+    }
+
+    /// The roll follows the text: it runs while the box is empty and rests on
+    /// the tip it reached once there is something typed over it.
+    func refreshTipRotation() {
+        tipRoller?.setActive(textView.text.isEmpty)
+    }
+
+    /// Shows or hides the tip, as the text decides. A change here cuts short
+    /// a roll that was running its own fade: the text outranks the animation,
+    /// and the next roll starts clean from the line it is on.
+    func setPlaceholderVisible(_ visible: Bool) {
+        refreshTipRotation()
+        guard visible != showsPlaceholder else { return }
+        showsPlaceholder = visible
+        placeholderLabel.layer.removeAllAnimations()
+        placeholderLabel.transform = .identity
+        placeholderLabel.alpha = visible ? 1 : 0
+    }
+
+    deinit {
+        // The roller's clock cancels itself as it goes: `deinit` here is not
+        // main-actor isolated, and stopping it is a main-actor call.
+        NotificationCenter.default.removeObserver(self)
+        delegate = nil
+        cancellables.forEach { $0.cancel() }
+        cancellables.removeAll()
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        // Off the page nobody reads it: the clock stops with the view, and
+        // comes back on the line it left.
+        tipRoller?.setActive(newWindow != nil && textView.text.isEmpty)
+    }
+
+    override func initializeViews() {
         super.initializeViews()
-        clipsToBounds = true
-        NotificationCenter.default.addObserver(self, selector: #selector(updateReturnKeyType), name: .composerBehaviorChanged, object: nil)
 
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(updateReturnKeyType),
+            name: .composerBehaviorChanged,
+            object: nil,
+        )
+        // VoiceOver stops the roll while it runs; this is what starts it again
+        // once it is off.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(voiceOverStatusChanged),
+            name: UIAccessibility.voiceOverStatusDidChangeNotification,
+            object: nil,
+        )
+
+        addSubview(elementClipper)
+        elementClipper.clipsToBounds = true
         textView.font = font
         textView.delegate = self
         textView.showsVerticalScrollIndicator = false
         textView.showsHorizontalScrollIndicator = false
+        textView.alwaysBounceVertical = false
+        textView.alwaysBounceHorizontal = false
         textView.textColor = .label
+        textView.textAlignment = .natural
         textView.backgroundColor = .clear
         textView.textContainerInset = .zero
         textView.textContainer.lineBreakMode = .byTruncatingTail
         textView.textContainer.lineFragmentPadding = .zero
+        textView.textContainer.maximumNumberOfLines = 0
         textView.clipsToBounds = false
-        textView.onSubmit = { [weak self] in self?.onSubmit?() }
-        textView.onRecallLastMessage = { [weak self] in self?.onRecallLastMessage?() }
-        textView.onImagePasted = { [weak self] in self?.onImport?(.image($0)) }
-        textView.onVideosPasted = { [weak self] in self?.onImport?(.drop($0)) }
-        textView.onLargeTextPasted = { [weak self] in self?.onImport?(.text($0)) }
-
-        let placeholder = String(localized: "Ask anything")
-        placeholderLabel.text = placeholder
+        textView.isSelectable = true
+        textView.isScrollEnabled = true
+        textView.isEditable = true
+        textView.onReturnKeyPressed = { [weak self] in
+            guard let self else { return }
+            if ComposerBehavior.useConfirmationOnSend {
+                textView.insertText("\n")
+            } else {
+                delegate?.onComposerInputSubmitButtonTapped()
+            }
+        }
+        textView.onCommandReturnKeyPressed = { [weak self] in
+            self?.delegate?.onComposerInputSubmitButtonTapped()
+        }
+        textView.onImagePasted = { [weak self] image in
+            self?.delegate?.onComposerInputPastingImage(image: image)
+        }
+        elementClipper.addSubview(textView)
         placeholderLabel.font = font
         placeholderLabel.textColor = .placeholderText
+        // the text view is named by it instead; read twice otherwise
         placeholderLabel.isAccessibilityElement = false
-        textView.accessibilityLabel = placeholder
+        elementClipper.addSubview(placeholderLabel)
 
-        [cameraButton, textView, placeholderLabel, moreButton, sendButton].forEach(addSubview)
+        // The tips the empty box shows, rolled in place of a placeholder.
+        let roller = ComposerTipRoller(label: placeholderLabel, tips: ComposerTips.all)
+        roller.isVisible = { [weak self] in
+            guard let self else { return false }
+            return textView.text.isEmpty && window != nil
+        }
+        roller.onShow = { [weak self] tip in
+            // the text view is named by the placeholder instead, and it is
+            // the one thing a reader can focus
+            self?.textView.accessibilityLabel = tip
+        }
+        tipRoller = roller
+        elementClipper.addSubview(rewriteButton)
+        rewriteButton.draftProvider = { [weak self] in self?.textView.text ?? "" }
+        rewriteButton.onRewrite = { [weak self] draft in
+            self?.delegate?.onComposerInputRewriteRequested(draft: draft)
+        }
+        rewriteButton.onCancel = { [weak self] in
+            self?.delegate?.onComposerInputRewriteCancelled()
+        }
+
+        // the icons and the rest of the band share a height of 30;
+        // the band is max(30, textHeight) plus the insets
+        textHeight.removeDuplicates()
+            .compactMap { [weak self] textHeight -> CGFloat? in
+                guard let self else { return nil }
+                // Room to write before a word is typed, and the band grows
+                // from there: it is the one thing in the card a reader writes
+                // in, and the row under it is theirs to read.
+                return max(
+                    max(textLayoutHeight(textHeight), iconSize.height) + inset.top + inset.bottom,
+                    ComposerMetrics.Input.minHeight,
+                )
+            }
+            .ensureMainThread()
+            .sink { [weak self] height in self?.heightPublisher.send(height) }
+            .store(in: &cancellables)
+        updatePlaceholder()
         updateReturnKeyType()
-        syncTextHeight(animated: false)
+        updateTextHeight()
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let scaleHalf = CGAffineTransform(scaleX: 0.5, y: 0.5)
-        [cameraButton, moreButton, sendButton].forEach { $0.transform = .identity }
 
-        let trailingX = bounds.width - spacing - iconSide
-        let bottomY = bounds.height - iconSide - spacing
-        let isStandard = layoutStatus == .standard
-        let isEditing = layoutStatus == .editingText
-        let sendX = isEditing ? trailingX : bounds.width + spacing + (layoutStatus == .preFocusText ? spacing : 0)
+        elementClipper.frame = bounds
 
-        cameraButton.frame = CGRect(x: isStandard ? spacing : -spacing - iconSide, y: spacing, width: iconSide, height: iconSide)
-        cameraButton.alpha = isStandard ? 1 : 0
-        moreButton.frame = CGRect(x: trailingX, y: isEditing ? bottomY : spacing, width: iconSide, height: iconSide)
-        moreButton.alpha = isEditing ? 0 : 1
-        sendButton.frame = CGRect(x: sendX, y: isStandard ? spacing : bottomY, width: iconSide, height: iconSide)
-        sendButton.alpha = isEditing ? 1 : 0
+        layoutTextBand()
+        elementClipper.mirrorForLayoutDirection(
+            [textView, placeholderLabel, rewriteButton],
+        )
 
-        let textMinX = isStandard ? cameraButton.frame.maxX + spacing : spacing
-        textView.frame = CGRect(x: textMinX, y: (bounds.height - textHeight) / 2, width: max(0, trailingX - textMinX - spacing), height: textHeight)
-        placeholderLabel.frame = textView.frame
-
-        cameraButton.transform = layoutStatus == .preFocusText ? scaleHalf : .identity
-        moreButton.transform = isEditing ? scaleHalf : .identity
-        sendButton.transform = isEditing ? .identity : scaleHalf
-
-        mirrorForLayoutDirection([cameraButton, textView, placeholderLabel, moreButton, sendButton])
-        placeholderLabel.alpha = textView.text.isEmpty ? 1 : 0
-
-        if textView.bounds.width > 0, textView.bounds.width != lastMeasuredWidth {
-            lastMeasuredWidth = textView.bounds.width
-            syncTextHeight(animated: false)
-        }
+        updatePlaceholderAlpha()
     }
 
-    @objc dynamic func showPanelState(_ open: Bool) {
-        ComposerButton.setIcon(open ? "ComposerClose" : "ComposerMore", on: moreButton)
-        moreButton.accessibilityLabel = open ? String(localized: "Close") : String(localized: "More")
-    }
-
-    @objc dynamic func set(text: String) {
+    func set(text: String) {
         textView.text = text
-        placeholderLabel.alpha = text.isEmpty ? 1 : 0
+        updatePlaceholderAlpha()
         switchToRequiredStatus()
-        syncTextHeight(animated: true)
+        updateTextHeight()
     }
 
-    @objc dynamic func updateReturnKeyType() {
-        textView.returnKeyType = ComposerBehavior.useConfirmationOnSend ? .default : .send
+    /// The send is drawn on the row beneath the band; this band only reports
+    /// what a send would mean, and the row paints it.
+    func updateSendButton() {
+        updatePlaceholder()
     }
 
-    @objc dynamic func switchToRequiredStatus() {
-        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(switchToRequiredStatusEx), object: nil)
-        perform(#selector(switchToRequiredStatusEx), with: nil, afterDelay: 0.1)
-    }
-
-    @objc private dynamic func switchToRequiredStatusEx() {
-        let target: LayoutStatus = !textView.text.isEmpty || hasAttachments ? .editingText : textView.isFirstResponder ? .preFocusText : .standard
-        guard target != layoutStatus else { return }
-        doWithAnimation { self.layoutStatus = target }
-    }
-
-    @objc private dynamic func syncTextHeight(animated: Bool) {
-        let width = textView.bounds.width > 0 ? textView.bounds.width : .greatestFiniteMagnitude
-        let height = ceil(min(max(textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height, font.lineHeight), maxTextHeight))
-        guard height != textHeight else { return }
-        let apply = { [self] in
-            textHeight = height
-            preferredHeight = max(height, iconSide) + spacing * 2
-            setNeedsLayout()
+    @objc func updateReturnKeyType() {
+        switch ComposerBehavior.useConfirmationOnSend {
+        case true:
+            textView.returnKeyType = .default
+        case false:
+            textView.returnKeyType = .send
         }
-        animated ? doWithAnimation(apply) : apply()
     }
 
-    @objc private dynamic func notifyTextChange(_ text: String) {
-        syncTextHeight(animated: true)
-        onTextChanged?(text)
-        switchToRequiredStatus()
-    }
-
-    @objc dynamic func textViewDidBeginEditing(_ textView: UITextView) {
-        onBeginEditing?()
-        notifyTextChange(textView.text)
-    }
-
-    @objc dynamic func textViewDidEndEditing(_ textView: UITextView) {
-        textView.attributedText = NSAttributedString(string: textView.text ?? "", attributes: [.font: font, .foregroundColor: UIColor.label])
-        notifyTextChange(textView.text)
-    }
-
-    @objc dynamic func textViewDidChange(_ textView: UITextView) {
-        placeholderLabel.alpha = textView.text.isEmpty ? 1 : 0
-        notifyTextChange(textView.text)
-    }
-
-    @objc dynamic func textView(_ textView: UITextView, editMenuForTextIn _: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
-        UIMenu(children: suggestedActions + [
-            UIAction(title: String(localized: "Insert New Line")) { _ in textView.insertText("\n") },
-            UIAction(title: String(localized: "Paste as Attachment"), attributes: UIPasteboard.general.hasStrings ? [] : [.disabled]) { [weak self] _ in self?.onImport?(.paste) },
-            UIAction(title: String(localized: "More")) { [weak self] _ in self?.onMore?() },
-        ])
-    }
-
-    @objc dynamic func textView(_ textView: UITextView, shouldChangeTextIn _: NSRange, replacementText text: String) -> Bool {
-        if text == "\n", !ComposerBehavior.useConfirmationOnSend {
-            textView.resignFirstResponder()
-            onSubmit?()
-            return false
-        }
-        return true
-    }
-
-    class TextEditorView: UITextView {
-        @objc dynamic var onSubmit: () -> Void = {}
-        @objc dynamic var onRecallLastMessage: () -> Void = {}
-        @objc dynamic var onImagePasted: (UIImage) -> Void = { _ in }
-        @objc dynamic var onVideosPasted: ([NSItemProvider]) -> Void = { _ in }
-        @objc dynamic var onLargeTextPasted: (String) -> Void = { _ in }
-
-        override var keyCommands: [UIKeyCommand]? {
-            var commands = [UIKeyModifierFlags.alternate, [], .command].map {
-                UIKeyCommand(input: "\r", modifierFlags: $0, action: #selector(handleReturn(_:)))
-            }
-            if text?.isEmpty != false {
-                commands.append(UIKeyCommand(input: UIKeyCommand.inputUpArrow, modifierFlags: [], action: #selector(handleUpArrow)))
-            }
-            return commands
-        }
-
-        @objc private dynamic func handleUpArrow() {
-            guard text?.isEmpty != false else { return }
-            onRecallLastMessage()
-        }
-
-        override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-            action == #selector(paste(_:)) ? true : super.canPerformAction(action, withSender: sender)
-        }
-
-        override func paste(_ sender: Any?) {
-            if let image = UIPasteboard.general.image {
-                onImagePasted(image)
-                return
-            }
-            let videos = UIPasteboard.general.itemProviders.filter(ComposerAttachmentImport.isVideo)
-            guard videos.isEmpty else {
-                onVideosPasted(videos)
-                return
-            }
-            if ComposerBehavior.pasteLargeTextContentAsFile, let text = UIPasteboard.general.string, text.count > ComposerBehavior.longPasteThreshold {
-                onLargeTextPasted(text)
-                return
-            }
-            super.paste(sender)
-        }
-
-        @objc private dynamic func handleReturn(_ command: UIKeyCommand) {
-            if command.modifierFlags == .alternate || (command.modifierFlags.isEmpty && ComposerBehavior.useConfirmationOnSend) {
-                insertText("\n")
-            } else {
-                onSubmit()
-            }
-        }
+    /// VoiceOver turned on or off: the roll holds still while it runs, and
+    /// starts from the tip it was on once it is off.
+    @objc dynamic func voiceOverStatusChanged() {
+        tipRoller?.setActive(textView.text.isEmpty)
     }
 }

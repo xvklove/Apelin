@@ -1,32 +1,29 @@
-import ApelinProtocol
+@testable import ApelinProtocol
 import XCTest
 
+/// The names every provider takes, and the names earlier releases recorded.
 final class AgentToolNameTests: XCTestCase {
-    private static let projectLocalPrefixes = ["file_", "shell_", "git_"]
-
-    func testEveryToolUsesApelinNamespaceOrProjectLocalPrefix() {
-        var matchedLocalPrefixes: Set<String> = []
+    /// OpenAI, Bedrock and Kiro take `[a-zA-Z0-9_-]{1,64}`, Anthropic and
+    /// Gemini 128; `__` is how kwwk spells an MCP tool, `mcp__<server>__…`.
+    func testEveryNameIsOneEveryProviderTakes() throws {
+        let rule = try NSRegularExpression(pattern: "^[a-z][a-z0-9]*(_[a-z0-9]+)*$")
         for tool in AgentToolName.allCases {
             let name = tool.rawValue
-            let segments = name.split(separator: "_", omittingEmptySubsequences: false)
-            XCTAssertFalse(segments.contains(where: \.isEmpty), "\(name) has an empty segment")
-            if name.hasPrefix("apelin_") {
-                XCTAssertGreaterThanOrEqual(
-                    segments.count,
-                    3,
-                    "\(name) must follow apelin_<scope>_<verb>",
-                )
-            } else if let prefix = Self.projectLocalPrefixes.first(where: { name.hasPrefix($0) }) {
-                matchedLocalPrefixes.insert(prefix)
-                XCTAssertGreaterThanOrEqual(
-                    segments.count,
-                    2,
-                    "\(name) must follow <domain>_<verb>",
-                )
-            } else {
-                XCTFail("\(name) must start with apelin_ or a project-local prefix (\(Self.projectLocalPrefixes.joined(separator: ", ")))")
-            }
+            XCTAssertLessThanOrEqual(name.count, 64, name)
+            XCTAssertNotNil(rule.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)), name)
+            XCTAssertFalse(name.hasPrefix("mcp"), name)
         }
-        XCTAssertEqual(matchedLocalPrefixes, Set(Self.projectLocalPrefixes))
+        XCTAssertEqual(Set(AgentToolName.allCases.map(\.rawValue)).count, AgentToolName.allCases.count)
+    }
+
+    func testAnEarlierNameMeansTheToolItNamedAndNeverATodayOne() {
+        for (legacy, tool) in AgentToolName.legacyNames {
+            XCTAssertNil(AgentToolName(rawValue: legacy), "\(legacy) is a current name too")
+            XCTAssertEqual(AgentToolName.canonical(legacy), tool)
+        }
+        for tool in AgentToolName.allCases {
+            XCTAssertEqual(AgentToolName.canonical(tool.rawValue), tool)
+        }
+        XCTAssertNil(AgentToolName.canonical("mcp__server__tool"), "an MCP tool is no tool of Apelin's")
     }
 }

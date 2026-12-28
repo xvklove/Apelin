@@ -1,9 +1,20 @@
 import ApelinCore
-import ApelinDiagnosticsCore
+import ApelinCrashBlame
+import ApelinCrashReport
+import ApelinCrashSymbols
+import ApelinDiagnostics
 import ApelinLogReaderWorker
 import ApelinProtocol
+import ConfirmLoaded
 import Foundation
 
+/// `apelin-diagnostics`: logs, crash reports, load confirmation, the screen
+/// and the UI, every one through icli where icli can (the owner's rule), as
+/// mobile. The session host forwards `logStream` and `confirmLoaded` (both
+/// tasks), `crashList`, `crashSymbolicate`, `captureScreen`, `readUITree` and
+/// `uiAction`; the worker asks the host for two things only — a protected
+/// crash report by id (`crashOpen`) and the respring `confirmLoaded`
+/// triggers.
 public enum DiagnosticsWorker {
     public static func main() -> Never {
         #if os(iOS) && canImport(IcliKit)
@@ -12,45 +23,49 @@ public enum DiagnosticsWorker {
             let diagnostics = Diagnostics(icli: UnavailableIcli())
         #endif
         let pump = LogStreamPump(source: diagnostics)
-        let loadChecks = LoadCheckRegistry()
-        let passcodeTurns = PthreadLock()
         WorkerMain.run(role: .diagnostics, onCancel: { taskID, _ in
             pump.cancel(taskID)
-            loadChecks.cancel(taskID)
         }) { request, context in
-            if request.request.operation == .logStream {
-                return LogReaderWorker.serve(request, context: context, pump: pump)
-            }
-            var service = DiagnosticsService(
+            let service = DiagnosticsService(
                 diagnostics: diagnostics,
                 host: context.host,
                 home: context.assignment.home,
                 installRoot: context.assignment.installRoot,
-                emit: { context.emit($0, $1, $2) },
+                emit: { taskID, kind, payload in context.emit(taskID, kind, payload) },
             )
-            service.loadChecks = loadChecks
-            service.deviceUnlock = DeviceUnlock(
-                diagnostics: diagnostics,
-                keybag: IcliPasscodeCommand(installRoot: context.assignment.installRoot, home: context.assignment.home),
-                store: KeychainDevicePasscodeStore(),
-                serial: passcodeTurns,
-            )
+            if request.request.operation == .logStream {
+                return LogReaderWorker.serve(request, context: context, pump: pump)
+            }
             return await service.handle(request)
         }
     }
 }
 
-struct DiagnosticsService: Sendable {
-    let diagnostics: Diagnostics
-    let host: ApelinService
-    let home: String
-    let installRoot: String
-    var emit: @Sendable (TaskID, String, JSONValue?) -> Void = { _, _, _ in }
-    var deviceUnlock: DeviceUnlock?
-    var loadChecks = LoadCheckRegistry()
-    var processLookInterval = ConfirmLoaded.defaultLookInterval
+/// Every operation but the log stream, testable with a fake icli and a fake
+/// host.
+public struct DiagnosticsService: Sendable {
+    public let diagnostics: Diagnostics
+    public let host: ApelinService
+    public let home: String
+    public let installRoot: String
+    /// Appends an event to one of this worker's tasks; the host numbers it.
+    public var emit: @Sendable (TaskID, String, JSONValue?) -> Void
 
-    func handle(_ request: ChannelRequest) async -> (WireReply, [OwnedDescriptor]) {
+    public init(
+        diagnostics: Diagnostics,
+        host: ApelinService,
+        home: String,
+        installRoot: String,
+        emit: @escaping @Sendable (TaskID, String, JSONValue?) -> Void = { _, _, _ in },
+    ) {
+        self.diagnostics = diagnostics
+        self.host = host
+        self.home = home
+        self.installRoot = installRoot
+        self.emit = emit
+    }
+
+    public func handle(_ request: ChannelRequest) async -> (WireReply, [OwnedDescriptor]) {
         switch request.request.operation {
         case .crashList:
             await WorkerMain.serve(CrashListRequest.self, request) { list in
@@ -60,7 +75,9 @@ struct DiagnosticsService: Sendable {
             await WorkerMain.serve(CrashSymbolicateRequest.self, request) { try await crashSymbolicate($0) }
         case .confirmLoaded:
             await WorkerMain.serve(ApelinProtocol.ConfirmLoadedRequest.self, request) { confirm in
-                guard let taskID = request.taskID else { throw ApelinError(.badRequest, "A confirmLoaded request needs a task ID.") }
+                guard let taskID = request.taskID else {
+                    throw ApelinError(.badRequest, "A confirmLoaded request needs a task ID.")
+                }
                 try await startConfirmLoaded(confirm, taskID: taskID)
                 return TaskHandle(taskID: taskID, kind: .confirmLoaded)
             }
@@ -68,39 +85,30 @@ struct DiagnosticsService: Sendable {
             await reply(request) {
                 let shot = try await blocking { try mapped { try diagnostics.screenshot() } }
                 let descriptor = try DescriptorFile.holding(shot.jpeg)
-                return (ApelinProtocol.CaptureScreenResponse(image: DescriptorSlot(index: 0), width: shot.width, height: shot.height), [descriptor])
+                return (
+                    ApelinProtocol.CaptureScreenResponse(
+                        image: DescriptorSlot(index: 0),
+                        width: shot.width,
+                        height: shot.height,
+                    ),
+                    [descriptor],
+                )
             }
         case .readUITree:
             await WorkerMain.serve(ApelinProtocol.ReadUITreeRequest.self, request) { try await readUITree($0) }
         case .uiAction:
             await WorkerMain.serve(ApelinProtocol.UIActionRequest.self, request) { try await uiAction($0) }
-        case .devicePasscodeState:
-            await WorkerMain.serve(DevicePasscodeStateRequest.self, request) { _ in
-                let passcodes = try requireDeviceUnlock()
-                return try await blocking { try passcodes.state() }
-            }
-        case .devicePasscodeSave:
-            await WorkerMain.serve(DevicePasscodeSaveRequest.self, request) { save in
-                let passcodes = try requireDeviceUnlock()
-                return try await blocking { try mapped { try passcodes.saveAndTest(save.passcode) } }
-            }
-        case .devicePasscodeRemove:
-            await WorkerMain.serve(DevicePasscodeRemoveRequest.self, request) { _ in
-                let passcodes = try requireDeviceUnlock()
-                try await blocking { try passcodes.remove() }
-                return Acknowledged()
-            }
         default:
             WorkerMain.unimplemented(request)
         }
     }
 
-    func requireDeviceUnlock() throws -> DeviceUnlock {
-        guard let deviceUnlock else { throw ApelinError(.unavailable, "The device passcode is not available here.") }
-        return deviceUnlock
-    }
+    // MARK: Helpers
 
-    private func reply(_ request: ChannelRequest, _ body: () async throws -> (Encodable & Sendable, [OwnedDescriptor])) async -> (WireReply, [OwnedDescriptor]) {
+    private func reply(
+        _ request: ChannelRequest,
+        _ body: () async throws -> (Encodable & Sendable, [OwnedDescriptor]),
+    ) async -> (WireReply, [OwnedDescriptor]) {
         do {
             let (value, descriptors) = try await body()
             return (.success(request.request.requestID, EncodableBox(value)), descriptors)
@@ -112,6 +120,7 @@ struct DiagnosticsService: Sendable {
     }
 }
 
+/// icli's calls block for their window: run them off the cooperative pool.
 func blocking<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
     try await withCheckedThrowingContinuation { continuation in
         DispatchQueue.global(qos: .userInitiated).async {
@@ -128,6 +137,7 @@ func blocking<T: Sendable>(_ body: @escaping @Sendable () -> T) async -> T {
     }
 }
 
+/// A diagnostics error as the wire says it.
 func mapped<T>(_ body: () throws -> T) throws -> T {
     do {
         return try body()
@@ -152,7 +162,8 @@ private struct EncodableBox: Encodable {
     }
 }
 
-/// Unlinked temp file rewound to 0 so passing large attachments never blocks on a pipe buffer.
+/// An unlinked temporary file holding `data`, rewound, as a descriptor to
+/// pass: a pipe would block the writer before the reader has the other end.
 enum DescriptorFile {
     static func holding(_ data: Data) throws -> OwnedDescriptor {
         var template = Array((NSTemporaryDirectory() + "apelin-diagnostics.XXXXXX").utf8CString)

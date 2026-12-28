@@ -1,72 +1,188 @@
 import ApelinCore
 import ApelinProtocol
+import Then
 import UIKit
 
-final class NewProjectController: FormTableController {
+/// Creates a project through the same template API the agent host uses: its
+/// name first, then every template the installed extensions offer, one
+/// section per kind, the chosen one ticked. With the empty workspace ticked,
+/// a Git repository's address may go under it: the project is made empty as
+/// ever, and its first message asks the agent to import the repository and
+/// work out how it builds.
+final class NewProjectController: TableController, UITextFieldDelegate {
+    /// The project made, and the message its first conversation sends, if any.
     var onCreate: ((ProjectSummary, _ firstPrompt: String?) -> Void)?
+    var onCanCreateChange: ((Bool) -> Void)?
+    private let dismissesOnCreate: Bool
+    private let preferredTemplateID: String?
 
-    private struct Choice {
+    private struct Choice: Equatable {
         let template: TemplateSummary
         let kind: DevelopmentExtensionKind
     }
 
+    private enum Section: Hashable {
+        case name
+        case format
+        case kind(DevelopmentExtensionKind)
+        case repository
+    }
+
+    private enum Row: Equatable {
+        case name
+        case format(ProjectOutputFormat, selected: Bool)
+        case template(Choice, selected: Bool)
+        case repository
+
+        var id: String {
+            switch self {
+            case .name: "name"
+            case let .format(format, _): "format:" + format.rawValue
+            case let .template(choice, _): "template:" + choice.template.id
+            case .repository: "repository"
+            }
+        }
+    }
+
+    /// What the page offers until the catalog is read, or when it cannot be:
+    /// the build worker's built-in workspace, which needs no SDK or toolchain.
+    /// Its words are the worker's, looked up in the catalogue when drawn.
     private static let emptyWorkspace = Choice(
-        template: TemplateSummary(id: "wiki.qaq.apelin.workspace/empty", displayName: "Empty", summary: "An empty workspace. No SDK or toolchain is required."),
+        template: TemplateSummary(
+            id: "wiki.qaq.apelin.workspace/empty",
+            displayName: "Empty",
+            summary: "An empty workspace. No SDK or toolchain is required.",
+        ),
         kind: .workspace,
     )
 
     private var choices = [NewProjectController.emptyWorkspace]
-    @objc private dynamic var selectedID = NewProjectController.emptyWorkspace.template.id
+    private var selectedID = NewProjectController.emptyWorkspace.template.id
+    /// What an app template's build makes; only shown, and only sent, for an
+    /// app template. A deb is what every template wrote until this choice
+    /// existed, so it stays the default.
+    private var outputFormat = ProjectOutputFormat.deb
     private var draft = ProjectCreationDraft()
-    @objc private dynamic var loading = false
+    private var loading = false
 
-    private lazy var nameField = UITextField.formField(
-        placeholder: draft.suggestion, accessibilityLabel: String(localized: "Project Name"),
-        autocapitalization: .sentences, returnKey: .done,
-        onChange: { [weak self] in self?.nameChanged() },
-        onReturn: {
-            [weak self] in if self?.canCreate == true {
-                self?.createProject()
-            }
-        },
-    )
-    private lazy var repositoryField = UITextField.formField(
-        placeholder: String(localized: "https://github.com/owner/repository"), accessibilityLabel: String(localized: "Git Repository"),
-        keyboard: .URL, contentType: .URL, returnKey: .done,
-        onReturn: {
-            [weak self] in if self?.canCreate == true {
-                self?.createProject()
-            }
-        },
-    )
-    @objc private dynamic lazy var nameCell = UITableViewCell.formField(nameField, minHeight: 44)
-    @objc private dynamic lazy var repositoryCell = UITableViewCell.formField(repositoryField, minHeight: 44)
-    @objc private dynamic lazy var createButton = UIBarButtonItem.text(String(localized: "Create")) { [weak self] in self?.createProject() }
-    @objc private dynamic lazy var creatingIndicator = UIBarButtonItem.spinner(label: String(localized: "Creating Project…"))
+    private let nameField = UITextField()
+    private lazy var nameCell = Self.cell(containing: nameField)
+    private let repositoryField = UITextField()
+    private lazy var repositoryCell = Self.cell(containing: repositoryField)
 
-    @objc dynamic var canCreate: Bool {
+    private static func cell(containing field: UITextField) -> UITableViewCell {
+        UITableViewCell(style: .default, reuseIdentifier: nil).then { cell in
+            cell.selectionStyle = .none
+            cell.isAccessibilityElement = false
+            field.translatesAutoresizingMaskIntoConstraints = false
+            cell.contentView.addSubview(field)
+            NSLayoutConstraint.activate([
+                field.leadingAnchor.constraint(equalTo: cell.contentView.layoutMarginsGuide.leadingAnchor),
+                field.trailingAnchor.constraint(equalTo: cell.contentView.layoutMarginsGuide.trailingAnchor),
+                field.topAnchor.constraint(equalTo: cell.contentView.topAnchor, constant: 12),
+                field.bottomAnchor.constraint(equalTo: cell.contentView.bottomAnchor, constant: -12),
+            ])
+        }
+    }
+
+    private static let templateCellID = "template"
+
+    private lazy var dataSource = TableDataSource<Section, String, Row>(
+        tableView: tableView,
+        identifier: \.id,
+    ) { [weak self] table, indexPath, row in
+        guard let self else { return nil }
+        switch row {
+        case .name:
+            return nameCell
+        case .repository:
+            return repositoryCell
+        case let .format(format, selected):
+            let cell = table.dequeueReusableCell(withIdentifier: Self.templateCellID, for: indexPath)
+            configure(cell, format: format, selected: selected)
+            return cell
+        case let .template(choice, selected):
+            let cell = table.dequeueReusableCell(withIdentifier: Self.templateCellID, for: indexPath)
+            configure(cell, choice: choice, selected: selected)
+            return cell
+        }
+    }
+
+    var canCreate: Bool {
         !loading && draft.isValid
     }
 
-    @objc private dynamic var importsRepository: Bool {
-        selectedID == Self.emptyWorkspace.template.id
+    init(templateID: String? = nil, dismissesOnCreate: Bool = true) {
+        preferredTemplateID = templateID
+        self.dismissesOnCreate = dismissesOnCreate
+        super.init(style: .insetGrouped)
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) {
+        fatalError("Use init()")
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         title = String(localized: "New Project")
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.templateCellID)
         tableView.keyboardDismissMode = .onDrag
+        nameField.delegate = self
+        // empty until typed in: the generated name is the placeholder, and
+        // the one the project starts with when nothing is typed
+        nameField.placeholder = draft.suggestion
+        nameField.accessibilityLabel = String(localized: "Project Name")
+        nameField.font = .preferredFont(forTextStyle: .body)
+        nameField.adjustsFontForContentSizeCategory = true
+        nameField.autocorrectionType = .no
+        nameField.clearButtonMode = .whileEditing
+        nameField.returnKeyType = .done
+        nameField.addTarget(self, action: #selector(nameChanged), for: .editingChanged)
+        repositoryField.delegate = self
+        repositoryField.placeholder = String(localized: "https://github.com/owner/repository")
+        repositoryField.accessibilityLabel = String(localized: "Git Repository")
+        repositoryField.font = .preferredFont(forTextStyle: .body)
+        repositoryField.adjustsFontForContentSizeCategory = true
+        repositoryField.keyboardType = .URL
+        repositoryField.textContentType = .URL
+        repositoryField.autocapitalizationType = .none
+        repositoryField.autocorrectionType = .no
+        repositoryField.spellCheckingType = .no
+        repositoryField.clearButtonMode = .whileEditing
+        repositoryField.returnKeyType = .done
         navigationItem.rightBarButtonItem = createButton
-        createButton.isEnabled = canCreate
+        dataSource.headerTitle = { section in
+            switch section {
+            case .name: String(localized: "Name")
+            case .format: String(localized: "Output")
+            case let .kind(kind): kind.displayName
+            case .repository: String(localized: "Git Repository")
+            }
+        }
+        dataSource.footerTitle = { [weak self] section in
+            switch section {
+            case .name:
+                String(localized: "Leave it empty to use the name shown for now. Your agent will name the project once it knows what you’re making.")
+            case .format:
+                self?.outputFormat == .ipa
+                    ? String(localized: "The build makes one minimal app as an .ipa. Install it on this device, or export it in Distribute… to sign it for another.")
+                    : String(localized: "The build makes a .deb your package manager installs on a jailbroken device.")
+            case .repository:
+                String(localized: "Optional. Your agent imports the repository into the new project and works out how to build it.")
+            case .kind: nil
+            }
+        }
+        updateCreate()
         updateRows()
-        formDataSource.beginLoad()
+        dataSource.beginLoad()
         Task { [weak self] in
             guard let self else { return }
             let existing = await (try? ProjectSummary.load()) ?? []
             guard !Task.isCancelled else { return }
             draft.avoidExisting(existing.map(\.name))
             nameField.placeholder = draft.suggestion
-            createButton.isEnabled = canCreate
+            updateCreate()
             do {
                 let catalog = try await ApelinService.app.extensionList()
                 guard !Task.isCancelled else { return }
@@ -76,90 +192,218 @@ final class NewProjectController: FormTableController {
                 }.filter { seen.insert($0.template.id).inserted }
                 guard !available.isEmpty else { return }
                 choices = available
-                if !available.contains(where: { $0.template.id == self.selectedID }) {
-                    selectedID = (available.first { $0.kind == .workspace } ?? available[0]).template.id
-                }
+                selectedID = initialSelection(in: available)
                 updateRows()
             } catch { presentNotice(title: "Templates Unavailable", message: error.readableMessage) }
         }
     }
 
-    @objc private dynamic func updateRows() {
-        var sections = [FormSection(
-            "name", header: String(localized: "Name"),
-            footer: String(localized: "Leave it empty to use the name shown for now. Your agent will name the project once it knows what you’re making."),
-            rows: [.view("name", cell: nameCell) { [weak self] in self?.nameField.becomeFirstResponder() }],
-        )]
-        for kind in DevelopmentExtensionKind.displayOrder {
-            let group = choices.filter { $0.kind == kind }
-            guard !group.isEmpty else { continue }
-            if kind == .workspace, importsRepository {
-                sections.append(FormSection(
-                    "repository", header: String(localized: "Git Repository"),
-                    footer: String(localized: "Optional. Your agent imports the repository into the new project and works out how to build it."),
-                    rows: [.view("repository", cell: repositoryCell) { [weak self] in self?.repositoryField.becomeFirstResponder() }],
-                ))
-            }
-            sections.append(FormSection("kind.\(kind.rawValue)", header: kind.displayName, rows: group.map { choice in
-                let selected = choice.template.id == selectedID
-                let title = String(localized: String.LocalizationValue(choice.template.displayName))
-                let detail = choice.template.summary.map { String(localized: String.LocalizationValue($0)) }
-                return .value(
-                    "template:" + choice.template.id, title: title, detail: detail, style: .explanatory,
-                    image: ProjectIcon.image(for: choice.kind).map { .rendered($0, id: "kind:\(choice.kind.rawValue)") }, imageMaxSize: 36, reserveImageSize: true,
-                    detailColor: .secondaryLabel, accessory: selected ? .checkmark : .none,
-                    a11y: FormAccessibility(label: [title, detail].compactMap(\.self).joined(separator: ", "), traits: selected ? [.button, .selected] : .button, isElement: true),
-                    onSelect: { [weak self] in
-                        self?.selectedID = choice.template.id
-                        self?.updateRows()
-                    },
-                )
+    /// The template asked for, else the one already ticked, else the
+    /// workspace, else the first.
+    private func initialSelection(in available: [Choice]) -> String {
+        let wanted = [preferredTemplateID, selectedID].compactMap(\.self)
+        if let id = wanted.first(where: { id in available.contains { $0.template.id == id } }) {
+            return id
+        }
+        return (available.first { $0.kind == .workspace } ?? available[0]).template.id
+    }
+
+    private lazy var createButton = UIBarButtonItem(
+        title: String(localized: "Create"),
+        primaryAction: UIAction { [weak self] _ in self?.createProject() },
+    )
+
+    private lazy var creatingIndicator = UIBarButtonItem(customView: UIActivityIndicatorView(style: .medium).then {
+        $0.startAnimating()
+        $0.isAccessibilityElement = true
+        $0.accessibilityLabel = String(localized: "Creating Project…")
+    })
+
+    /// The repository field shows above the workspace section while the
+    /// empty workspace is ticked.
+    private func updateRows() {
+        var sections: [(Section, [Row])] = [(.name, [.name])]
+        if isAppTemplate {
+            sections.append((.format, ProjectOutputFormat.allCases.map { format in
+                .format(format, selected: format == outputFormat)
             }))
         }
-        apply(sections)
+        for kind in DevelopmentExtensionKind.displayOrder {
+            let rows = choices.filter { $0.kind == kind }
+                .map { Row.template($0, selected: $0.template.id == selectedID) }
+            guard !rows.isEmpty else { continue }
+            if kind == .workspace, importsRepository {
+                sections.append((.repository, [.repository]))
+            }
+            sections.append((.kind(kind), rows))
+        }
+        dataSource.update(sections, reconfigure: true)
     }
 
-    @objc private dynamic func nameChanged() {
+    private var importsRepository: Bool {
+        selectedID == Self.emptyWorkspace.template.id
+    }
+
+    /// Only an app template offers the choice; every other template builds
+    /// what it says in its own description.
+    private var isAppTemplate: Bool {
+        choices.first { $0.template.id == selectedID }?.kind == .app
+    }
+
+    /// The address typed, when the empty workspace takes one; nil when
+    /// nothing is typed.
+    private var repositoryAddress: String? {
+        guard importsRepository else { return nil }
+        let address = (repositoryField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return address.isEmpty ? nil : address
+    }
+
+    /// Only the basics: HTTPS, a host, and no user or token written into it,
+    /// which would go into the conversation. The agent reports the rest.
+    private static func isImportable(_ address: String) -> Bool {
+        guard let url = URLComponents(string: address), url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else { return false }
+        return true
+    }
+
+    private func configure(_ cell: UITableViewCell, choice: Choice, selected: Bool) {
+        var content = UIListContentConfiguration.explanatoryCell()
+        content.image = ProjectIcon.image(for: choice.kind)
+        content.imageProperties.maximumSize = CGSize(width: 36, height: 36)
+        content.imageProperties.reservedLayoutSize = CGSize(width: 36, height: 36)
+        content.text = Self.catalogText(choice.template.displayName)
+        content.secondaryText = choice.template.summary.map(Self.catalogText)
+        content.secondaryTextProperties.color = .secondaryLabel
+
+        cell.contentConfiguration = content
+        cell.accessoryType = selected ? .checkmark : .none
+        // the tick is drawn; the trait says it
+        cell.isAccessibilityElement = true
+        cell.accessibilityLabel = [content.text, content.secondaryText].compactMap(\.self).joined(separator: ", ")
+        cell.accessibilityTraits = selected ? [.button, .selected] : .button
+    }
+
+    /// A template's name and summary are its extension's English; the
+    /// catalogue has the shipped ones, and anything else stays as written.
+    private static func catalogText(_ text: String) -> String {
+        String(localized: String.LocalizationValue(text))
+    }
+
+    /// A row of the output format: what the build hands back, in the words
+    /// the agent's tool description and the project description skill use.
+    private func configure(_ cell: UITableViewCell, format: ProjectOutputFormat, selected: Bool) {
+        var content = UIListContentConfiguration.subtitleCell()
+        content.text = switch format {
+        case .deb: String(localized: ".deb Package")
+        case .ipa: String(localized: ".ipa")
+        }
+        content.secondaryText = switch format {
+        case .deb: String(localized: "A package your package manager installs on a jailbroken device.")
+        case .ipa: String(localized: "A minimal iOS app, zipped. Installs on this device, or signs for another with a certificate.")
+        }
+        content.secondaryTextProperties.color = .secondaryLabel
+        cell.contentConfiguration = content
+        cell.accessoryType = selected ? .checkmark : .none
+        // the tick is drawn; the trait says it
+        cell.isAccessibilityElement = true
+        cell.accessibilityLabel = [content.text, content.secondaryText].compactMap(\.self).joined(separator: ", ")
+        cell.accessibilityTraits = selected ? [.button, .selected] : .button
+    }
+
+    override func tableView(_: UITableView, willSelectRowAt indexPath: IndexPath) -> IndexPath? {
+        switch dataSource.value(at: indexPath) {
+        case .template, .format:
+            break
+        case .repository:
+            repositoryField.becomeFirstResponder()
+            return nil
+        default:
+            // a tap beside the field still means the field
+            nameField.becomeFirstResponder()
+            return nil
+        }
+        return indexPath
+    }
+
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        switch dataSource.value(at: indexPath) {
+        case let .format(format, _):
+            outputFormat = format
+            updateRows()
+        case let .template(choice, _):
+            selectedID = choice.template.id
+            updateRows()
+        default:
+            break
+        }
+    }
+
+    @objc private func nameChanged() {
         draft.edit(nameField.text ?? "")
-        createButton.isEnabled = canCreate
+        updateCreate()
     }
 
-    @objc private dynamic func setCreating(_ creating: Bool) {
+    private func updateCreate() {
+        createButton.isEnabled = canCreate
+        onCanCreateChange?(canCreate)
+    }
+
+    /// While the request is out the page holds still: no edits, no other
+    /// template, no close, and the spinner where Create was.
+    private func setCreating(_ creating: Bool) {
         loading = creating
         navigationItem.rightBarButtonItem = creating ? creatingIndicator : createButton
         navigationItem.leftBarButtonItem?.isEnabled = !creating
         navigationItem.hidesBackButton = creating
         navigationController?.isModalInPresentation = creating
         tableView.isUserInteractionEnabled = !creating
-        createButton.isEnabled = canCreate
+        updateCreate()
     }
 
-    @objc private dynamic static func isImportable(_ address: String) -> Bool {
-        guard let url = URLComponents(string: address), url.scheme?.lowercased() == "https",
-              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil
-        else { return false }
-        return true
+    func textFieldShouldReturn(_: UITextField) -> Bool {
+        if canCreate {
+            createProject()
+        }
+        return false
     }
 
-    @objc dynamic func createProject() {
+    func createProject() {
         guard canCreate, let entry = choices.first(where: { $0.template.id == selectedID }) else { return }
-        let rawAddress = importsRepository ? (repositoryField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : ""
-        let address = rawAddress.isEmpty ? nil : rawAddress
+        let address = repositoryAddress
         if let address, !Self.isImportable(address) {
             presentNotice(title: "Check the Repository Address", message: "Enter an HTTPS address, such as https://github.com/owner/repository, with no username or token in it. Save a token in Settings ▸ Git instead.")
             return
         }
-        let firstPrompt = address.map { String(localized: "Import the Git repository \($0) into this workspace with git_clone, then work out how to build it and tell me what you find.") }
+        let firstPrompt = address.map { address in
+            String(localized: "Import the Git repository \(address) into this workspace with git_clone, then work out how to build it and tell me what you find.")
+        }
         view.endEditing(true)
-        let (name, automaticallyName) = (draft.trimmedName, draft.automaticallyName)
+        let name = draft.trimmedName
+        let automaticallyName = draft.automaticallyName
         setCreating(true)
         Task {
             defer { setCreating(false) }
             do {
-                let created = try await ApelinService.app.projectCreate(ProjectCreateRequest(templateID: entry.template.id, name: name, automaticallyName: automaticallyName))
+                let created = try await ApelinService.app.projectCreate(ProjectCreateRequest(
+                    templateID: entry.template.id,
+                    name: name,
+                    automaticallyName: automaticallyName,
+                    outputFormat: isAppTemplate ? outputFormat : nil,
+                ))
                 NotificationCenter.default.post(name: .apelinProjectsChanged, object: nil)
-                let project = ProjectSummary(name: created.name, kind: entry.kind, displayName: created.name, projectID: created.projectID, automaticallyNamed: automaticallyName)
-                dismiss(animated: true) { [onCreate] in onCreate?(project, firstPrompt) }
+                let project = ProjectSummary(
+                    name: created.name,
+                    kind: entry.kind,
+                    displayName: created.name,
+                    projectID: created.projectID,
+                    automaticallyNamed: automaticallyName,
+                )
+                if dismissesOnCreate {
+                    dismiss(animated: true) { [onCreate] in onCreate?(project, firstPrompt) }
+                } else {
+                    onCreate?(project, firstPrompt)
+                }
             } catch { presentNotice(title: "Unable to Create Project", message: error.readableMessage) }
         }
     }

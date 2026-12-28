@@ -3,10 +3,11 @@
 import SnapKit
 import UIKit
 
-class WelcomeListPage: UIViewController {
+/// The original repository page's table over its fixed action bar. Subclasses
+/// supply only the rows and the action for this step of Apelin's welcome.
+class WelcomeListPage: UIViewController, UITableViewDelegate {
     let tableView = FirstFillTableView(frame: .zero, style: .insetGrouped)
     let flow: WelcomeFlow
-    lazy var formList = FormList(tableView: tableView)
     @objc private dynamic var action: (() -> Void)?
     @objc dynamic var secondaryTitle: String? {
         nil
@@ -25,13 +26,14 @@ class WelcomeListPage: UIViewController {
         super.init(nibName: nil, bundle: nil)
     }
 
-    @available(*, unavailable) required init?(coder _: NSCoder) {
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) {
         fatalError("Use init(flow:)")
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = WelcomeFlow.groupedBackground
+        view.backgroundColor = WelcomeStyle.groupedBackground
         view.addSubview(tableView)
         view.addSubview(actionBar)
         tableView.snp.makeConstraints {
@@ -39,21 +41,19 @@ class WelcomeListPage: UIViewController {
             $0.bottom.equalTo(actionBar.snp.top)
         }
         actionBar.snp.makeConstraints { $0.leading.trailing.bottom.equalToSuperview() }
-        tableView.backgroundColor = WelcomeFlow.groupedBackground
-        tableView.delegate = formList
+        tableView.backgroundColor = WelcomeStyle.groupedBackground
+        tableView.delegate = self
     }
 
     @objc dynamic func next(_ action: @escaping () -> Void) {
         self.action = action
     }
 
-    func apply(_ sections: [FormSection], changedIDs: Set<String> = []) {
-        formList.apply(sections, changedIDs: changedIDs)
-    }
-
-    static func introSection(_ text: String) -> FormSection {
-        FormSection("intro", rows: [
-            .value("intro", title: text, style: .plain, textFont: .preferredFont(forTextStyle: .body), textLines: 0),
-        ])
+    func text(_ configuration: UIListContentConfiguration, _ text: String) -> UIView {
+        var configuration = configuration
+        configuration.text = text
+        let view = UITableViewHeaderFooterView()
+        view.contentConfiguration = configuration
+        return view
     }
 }

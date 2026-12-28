@@ -1,6 +1,7 @@
 import UIKit
 
 extension UIListContentConfiguration {
+    /// A name above a value or diagnostic that needs full body-sized text.
     static func stackedValueCell() -> Self {
         var content = valueCell()
         content.prefersSideBySideTextAndSecondaryText = false
@@ -10,6 +11,7 @@ extension UIListContentConfiguration {
         return content
     }
 
+    /// Supporting explanations sit one Dynamic Type style below the title.
     static func explanatoryCell() -> Self {
         var content = stackedValueCell()
         content.secondaryTextProperties.font = .preferredFont(forTextStyle: .callout)
@@ -17,6 +19,9 @@ extension UIListContentConfiguration {
     }
 }
 
+/// A table view controller whose table is a `FirstFillTableView`: every
+/// page that is one table derives from this rather than from
+/// `UITableViewController` itself.
 class TableController: UITableViewController {
     private let tableStyle: UITableView.Style
 
@@ -36,8 +41,4 @@ class TableController: UITableViewController {
         table.delegate = self
         tableView = table
     }
-}
-
-final class TableFootnoteView: UIView {
-    @objc dynamic func fit(in _: UITableView) {}
 }

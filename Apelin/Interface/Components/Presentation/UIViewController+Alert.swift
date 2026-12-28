@@ -1,82 +1,94 @@
+import AlertController
 import UIKit
 
+/// The two alerts nearly every page needs, a notice to acknowledge and a
+/// question to answer, and a line of text to type. Irisin's.
+///
+/// AlertController runs `String(localized:)` on every title and message it
+/// is given, against this app's `Localizable.xcstrings`. Pass the English
+/// catalogue key, never already-localized text; the `String` overloads are
+/// for text that is dynamic (an error's description), which misses the
+/// catalogue and comes back as it is. A literal handed straight to
+/// AlertController never reaches the catalogue either: Xcode's extractor
+/// only sees one passed to a function declared in this module.
 extension UIViewController {
-    var topmostPresented: UIViewController {
-        var top = self
-        while let presented = top.presentedViewController, !presented.isBeingDismissed {
-            top = presented
-        }
-        return top
-    }
-
-    func presentNotice(title: String.LocalizationValue, message: String.LocalizationValue, dismissTitle: String.LocalizationValue = "Dismiss", onDismiss: @escaping () -> Void = {}) {
-        presentNotice(title: title, message: String(localized: message), dismissTitle: dismissTitle, onDismiss: onDismiss)
+    func presentNotice(
+        title: String.LocalizationValue,
+        message: String.LocalizationValue,
+        dismissTitle: String.LocalizationValue = "Dismiss",
+        onDismiss: @escaping () -> Void = {},
+    ) {
+        present(AlertViewController(title: title, message: message) { context in
+            context.addAction(title: dismissTitle) {
+                context.dispose { onDismiss() }
+            }
+        }, animated: true)
     }
 
     @_disfavoredOverload
-    func presentNotice(title: String.LocalizationValue, message: String, dismissTitle: String.LocalizationValue = "Dismiss", onDismiss: @escaping () -> Void = {}) {
-        let alert = UIAlertController(
-            title: String(localized: title),
-            message: message.isEmpty ? nil : message,
-            preferredStyle: .alert,
+    func presentNotice(
+        title: String.LocalizationValue,
+        message: String,
+        dismissTitle: String.LocalizationValue = "Dismiss",
+        onDismiss: @escaping () -> Void = {},
+    ) {
+        presentNotice(
+            title: title,
+            message: String.LocalizationValue(message),
+            dismissTitle: dismissTitle,
+            onDismiss: onDismiss,
         )
-        alert.addAction(UIAlertAction(title: String(localized: dismissTitle), style: .cancel) { _ in
-            onDismiss()
-        })
-        topmostPresented.present(alert, animated: true)
     }
 
+    /// `destructive` paints the alert in the delete colour, the filled
+    /// confirming button and the outlined Cancel, with white on the fill
+    /// whatever the accent's own is. The library has one accent for all and
+    /// reads it while the alert is built, and its buttons read it again for
+    /// their borders once they are in the window, so the swap lasts until
+    /// the alert is on screen. `cancelTitle` names the first button, the one
+    /// that answers no.
     func presentConfirmation(
-        title: String.LocalizationValue, message: String.LocalizationValue,
-        cancelTitle: String.LocalizationValue = "Cancel", confirmTitle: String.LocalizationValue = "Confirm",
-        destructive: Bool = false, onConfirm: @escaping () -> Void,
+        title: String.LocalizationValue,
+        message: String.LocalizationValue,
+        cancelTitle: String.LocalizationValue = "Cancel",
+        confirmTitle: String.LocalizationValue = "Confirm",
+        destructive: Bool = false,
+        onConfirm: @escaping () -> Void,
     ) {
-        let messageText = String(localized: message)
-        let alert = UIAlertController(
-            title: String(localized: title),
-            message: messageText.isEmpty ? nil : messageText,
-            preferredStyle: .alert,
-        )
-        alert.addAction(UIAlertAction(title: String(localized: cancelTitle), style: .cancel))
-        let confirm = UIAlertAction(
-            title: String(localized: confirmTitle),
-            style: destructive ? .destructive : .default,
-        ) { _ in
-            onConfirm()
+        let accent = AlertControllerConfiguration.accentColor
+        let accentForeground = AlertControllerConfiguration.accentForegroundColor
+        if destructive {
+            AlertControllerConfiguration.accentColor = .systemRed
+            AlertControllerConfiguration.accentForegroundColor = .white
         }
-        alert.addAction(confirm)
-        if !destructive {
-            alert.preferredAction = confirm
+        let alert = AlertViewController(title: title, message: message) { context in
+            context.addAction(title: cancelTitle) {
+                context.dispose()
+            }
+            context.addAction(title: confirmTitle, attribute: .accent) {
+                context.dispose { onConfirm() }
+            }
         }
-        topmostPresented.present(alert, animated: true)
+        present(alert, animated: true) {
+            AlertControllerConfiguration.accentColor = accent
+            AlertControllerConfiguration.accentForegroundColor = accentForeground
+        }
     }
 
     func presentTextInput(
-        title: String.LocalizationValue, message: String.LocalizationValue, placeholder: String.LocalizationValue,
-        text: String = "", doneTitle: String.LocalizationValue,
+        title: String.LocalizationValue,
+        message: String.LocalizationValue,
+        placeholder: String.LocalizationValue,
+        doneTitle: String.LocalizationValue,
         onConfirm: @escaping @MainActor (String) -> Void,
     ) {
-        let messageText = String(localized: message)
-        let placeholderText = String(localized: placeholder)
-        let alert = UIAlertController(
-            title: String(localized: title),
-            message: messageText.isEmpty ? nil : messageText,
-            preferredStyle: .alert,
-        )
-        alert.addTextField { field in
-            field.text = text
-            field.placeholder = placeholderText
-            field.clearButtonMode = .whileEditing
-            field.accessibilityLabel = placeholderText
-        }
-        alert.addAction(UIAlertAction(title: String(localized: "Cancel"), style: .cancel))
-        let confirm = UIAlertAction(title: String(localized: doneTitle), style: .default) { [weak alert] _ in
-            MainActor.assumeIsolated {
-                onConfirm(alert?.textFields?.first?.text ?? "")
-            }
-        }
-        alert.addAction(confirm)
-        alert.preferredAction = confirm
-        topmostPresented.present(alert, animated: true)
+        present(AlertInputViewController(
+            title: title,
+            message: message,
+            placeholder: placeholder,
+            text: "",
+            doneButtonText: doneTitle,
+            onConfirm: onConfirm,
+        ), animated: true)
     }
 }

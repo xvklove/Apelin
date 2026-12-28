@@ -1,19 +1,29 @@
 import SwiftUI
 
 extension ChatWidgetSnapshot.Chat {
-    var statusLine: String {
+    /// What its status is called, alone.
+    var statusWord: String {
         switch status {
         case .working: String(localized: "Working")
-        case .waiting: approvalStep.map { String(localized: "Approve: \($0)") } ?? String(localized: "Needs Approval")
+        case .waiting: String(localized: "Needs Approval")
         case .done: String(localized: "Done")
         case .failed: String(localized: "Failed")
         }
     }
 
+    /// Name the approval action directly, e.g. "Approve: Install" or "允许安装".
+    /// Keep it short enough for the small widget’s single status line.
+    var statusLine: String {
+        guard status == .waiting, let step = approvalStep else { return statusWord }
+        return String(localized: "Approve: \(step)")
+    }
+
+    /// The project, or General Chat for a conversation in none.
     var projectName: String {
         project ?? String(localized: "General Chat")
     }
 
+    /// The step a waiting approval is for, in a word.
     private var approvalStep: String? {
         switch approvalTool {
         case "apelin_package_install": String(localized: "Install")
@@ -25,7 +35,7 @@ extension ChatWidgetSnapshot.Chat {
         case "git_commit": String(localized: "Commit")
         case "git_pull": String(localized: "Pull")
         case "git_push": String(localized: "Push")
-        case "apelin_package_publish", "apelin_package_release": String(localized: "Publish")
+        case "apelin_package_publish": String(localized: "Publish")
         case "apelin_git_set_author", "apelin_git_save_credential", "apelin_git_remove_credential": String(localized: "Git Settings")
         case "apelin_project_create": String(localized: "Create Project")
         case "apelin_project_rename": String(localized: "Rename Project")
@@ -38,22 +48,19 @@ extension ChatWidgetSnapshot.Chat {
 }
 
 extension ChatWidgetSnapshot {
+    /// Prioritize pending approvals; otherwise show active work, or nothing when idle.
     var summaryLine: String? {
-        waitingCount > 0 ? String(localized: "\(waitingCount) awaiting approval")
-            : workingCount > 0 ? String(localized: "\(workingCount) working") : nil
-    }
-}
-
-struct ChatWidgetSummary: View {
-    let snapshot: ChatWidgetSnapshot
-
-    var body: some View {
-        if let summary = snapshot.summaryLine {
-            Text(summary).font(.rounded(.subheadline)).opacity(0.6).lineLimit(1).contentTransition(.numericText())
+        if waitingCount > 0 {
+            return String(localized: "\(waitingCount) awaiting approval")
         }
+        if workingCount > 0 {
+            return String(localized: "\(workingCount) working")
+        }
+        return nil
     }
 }
 
+/// The mark, the name and the counts trailing in the dim style.
 struct ChatWidgetHeader: View {
     let snapshot: ChatWidgetSnapshot
     let theme: WidgetTheme
@@ -61,43 +68,72 @@ struct ChatWidgetHeader: View {
     var body: some View {
         HStack(alignment: .center, spacing: WidgetSpacing.line) {
             MarkView(size: 22, braces: theme.braces)
-            Text(verbatim: "Apelin").font(.rounded(.subheadline, .bold))
+            Text(verbatim: "Apelin")
+                .font(.rounded(.subheadline, .bold))
             Spacer(minLength: WidgetSpacing.line)
-            ChatWidgetSummary(snapshot: snapshot)
+            if let summary = snapshot.summaryLine {
+                Text(summary)
+                    .font(.rounded(.subheadline))
+                    .opacity(0.6)
+                    .lineLimit(1)
+                    .contentTransition(.numericText())
+            }
         }
         .accessibilityElement(children: .combine)
     }
 }
 
+/// One line per conversation — its status dot, its title and its project —
+/// then how many more there are past the last.
 struct ChatWidgetRows: View {
     let snapshot: ChatWidgetSnapshot
     let theme: WidgetTheme
     let limit: Int
-    var spacing = WidgetSpacing.row, linksRows = false
+    var spacing: CGFloat = WidgetSpacing.row
+    /// Each row opens its conversation (the medium widget). The Live
+    /// Activity opens one conversation for the whole card instead.
+    var linksRows = false
 
     var body: some View {
-        let shown = snapshot.chats.prefix(limit)
+        let shown = Array(snapshot.chats.prefix(limit))
         let hidden = snapshot.totalCount - shown.count
         VStack(alignment: .leading, spacing: spacing) {
             ForEach(shown) { chat in
                 if linksRows {
-                    Link(destination: chat.link) { row(chat) }
+                    Link(destination: chat.link) {
+                        ChatWidgetRow(chat: chat, theme: theme)
+                    }
                 } else {
-                    row(chat)
+                    ChatWidgetRow(chat: chat, theme: theme)
                 }
             }
             if hidden > 0 {
-                Text("\(hidden) more chats").font(.rounded(.footnote)).opacity(0.5).padding(.leading, WidgetSpacing.dotColumn)
+                Text("\(hidden) more chats")
+                    .font(.rounded(.footnote))
+                    .opacity(0.5)
+                    .padding(.leading, WidgetSpacing.dotColumn)
             }
         }
     }
+}
 
-    private func row(_ chat: ChatWidgetSnapshot.Chat) -> some View {
+struct ChatWidgetRow: View {
+    let chat: ChatWidgetSnapshot.Chat
+    let theme: WidgetTheme
+
+    var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: WidgetSpacing.line) {
-            StatusDot(color: theme.color(for: chat.status)).alignmentGuide(.firstTextBaseline) { $0[.bottom] + 1.5 }
-            Text(verbatim: chat.title).font(.rounded(.subheadline)).lineLimit(1).layoutPriority(1)
+            StatusDot(color: theme.color(for: chat.status))
+                .alignmentGuide(.firstTextBaseline) { dimensions in dimensions[.bottom] + 1.5 }
+            Text(verbatim: chat.title)
+                .font(.rounded(.subheadline))
+                .lineLimit(1)
+                .layoutPriority(1)
             Spacer(minLength: WidgetSpacing.line)
-            Text(verbatim: chat.projectName).font(.rounded(.footnote)).opacity(0.5).lineLimit(1)
+            Text(verbatim: chat.projectName)
+                .font(.rounded(.footnote))
+                .opacity(0.5)
+                .lineLimit(1)
         }
         .accessibilityElement(children: .combine)
         .accessibilityValue(Text(chat.statusLine))

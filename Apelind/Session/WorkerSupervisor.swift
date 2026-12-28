@@ -3,27 +3,47 @@ import ApelinProtocol
 import Darwin
 import Foundation
 
+/// A worker process the session host started, known by the role it was
+/// spawned for and an instance key (a build ID, an agent session ID; nil for
+/// the shared environment, diagnostics and log-reader workers).
 final class WorkerProcess: @unchecked Sendable {
+    /// How long a worker has to answer. A worker runs a turn to completion on
+    /// its own clock, so the bound is generous: it is here to name the layer
+    /// that stopped answering, not to cut a slow turn short.
+    static let defaultDeadline: Duration = .seconds(300)
+
     let role: WorkerRole
     let key: String?
     let channel: WorkerChannel
-    private let kill: @Sendable () -> Void
     private let lock = PthreadLock()
-    @objc private dynamic var inFlight = 0
-    @objc private dynamic var idleSince = Date()
+    @objc dynamic private var inFlight = 0
+    @objc dynamic private var idleSince = Date()
 
-    init(role: WorkerRole, key: String?, channel: WorkerChannel, kill: @escaping @Sendable () -> Void = {}) {
-        self.role = role; self.key = key; self.channel = channel; self.kill = kill
+    init(role: WorkerRole, key: String?, channel: WorkerChannel) {
+        self.role = role
+        self.key = key
+        self.channel = channel
     }
 
-    @objc dynamic func end() {
-        channel.close(); kill()
-    }
-
-    func call(_ request: WireRequest, descriptors: [OwnedDescriptor], taskID: TaskID? = nil, resumed: Bool = false) async throws -> (WireReply, [OwnedDescriptor]) {
+    /// Forwards a request; `taskID` tells the worker which task it serves,
+    /// `resumed` that the host is starting it again after a restart, and
+    /// `deadline` bounds the wait for its answer.
+    func call(
+        _ request: WireRequest,
+        descriptors: [OwnedDescriptor],
+        taskID: TaskID? = nil,
+        resumed: Bool = false,
+        deadline: Duration? = WorkerProcess.defaultDeadline,
+    ) async throws -> (WireReply, [OwnedDescriptor]) {
         lock.withLock { inFlight += 1 }
         defer { lock.withLock { inFlight -= 1; idleSince = Date() } }
-        return try await channel.call(request, descriptors: descriptors, taskID: taskID, resumed: resumed)
+        return try await channel.call(
+            request,
+            descriptors: descriptors,
+            taskID: taskID,
+            resumed: resumed,
+            deadline: deadline,
+        )
     }
 
     @objc dynamic func idleFor() -> TimeInterval {
@@ -31,25 +51,34 @@ final class WorkerProcess: @unchecked Sendable {
     }
 }
 
-/// Spawns and supervises workers on demand (mobile roles dropped to uid/gid 501 before exec), sweeping idle workers.
+/// Starts workers on demand from `<install root>/usr/libexec/apelin/`,
+/// mobile roles as uid/gid 501 set before exec, each with its own
+/// socketpair; records the role at spawn and never asks the worker; stops a
+/// worker idle with no task for `idleTimeout`.
 actor WorkerSupervisor {
     static let idleTimeout: TimeInterval = 60
     static let readyTimeout: UInt64 = 10
 
-    struct Key: Hashable { var role: WorkerRole; var instance: String? }
+    struct Key: Hashable {
+        var role: WorkerRole
+        var instance: String?
+    }
 
     private let installRoot: String
     private let home: String
     private let queue = DispatchQueue(label: "wiki.qaq.apelind.workers")
     private var workers: [Key: WorkerProcess] = [:]
     private var starting: [Key: Task<WorkerProcess, Error>] = [:]
+
+    /// Set by the host: requests a worker sends, events it emits, and its exit.
     private var requestHandler: (@Sendable (WorkerProcess, ChannelRequest) async -> (WireReply, [OwnedDescriptor]))?
     private var eventHandler: (@Sendable (WorkerProcess, ChannelFrame) -> Void)?
     private var exitHandler: (@Sendable (WorkerProcess) -> Void)?
     private var busy: (@Sendable (WorkerRole, String?) async -> Bool)?
 
     init(installRoot: String, home: String) {
-        self.installRoot = installRoot; self.home = home
+        self.installRoot = installRoot
+        self.home = home
     }
 
     func configure(
@@ -58,7 +87,10 @@ actor WorkerSupervisor {
         onExit: @escaping @Sendable (WorkerProcess) -> Void,
         isBusy: @escaping @Sendable (WorkerRole, String?) async -> Bool,
     ) {
-        requestHandler = onRequest; eventHandler = onEvent; exitHandler = onExit; busy = isBusy
+        requestHandler = onRequest
+        eventHandler = onEvent
+        exitHandler = onExit
+        busy = isBusy
     }
 
     var count: Int {
@@ -69,6 +101,7 @@ actor WorkerSupervisor {
         workers[Key(role: role, instance: instance)]
     }
 
+    /// The running worker for the role and instance, started if needed.
     func worker(_ role: WorkerRole, instance: String? = nil) async throws -> WorkerProcess {
         let key = Key(role: role, instance: instance)
         if let worker = workers[key], !worker.channel.isClosed {
@@ -85,22 +118,23 @@ actor WorkerSupervisor {
         return worker
     }
 
+    /// Closes workers idle past the timeout with no task left.
     func sweep() async {
         for (key, worker) in workers where worker.idleFor() > Self.idleTimeout {
             if await busy?(key.role, key.instance) == true {
                 continue
             }
+            // While the check was awaited the worker may have taken a request,
+            // or exited and been replaced by a new one under the same key.
             guard workers[key] === worker, worker.idleFor() > Self.idleTimeout else { continue }
-            worker.channel.close(); workers[key] = nil
+            worker.channel.close()
+            workers[key] = nil
         }
     }
 
     func stopAll() {
-        workers.values.forEach { $0.channel.close() }; workers.removeAll()
-    }
-
-    func end(_ role: WorkerRole, instance: String? = nil) {
-        workers.removeValue(forKey: Key(role: role, instance: instance))?.end()
+        workers.values.forEach { $0.channel.close() }
+        workers.removeAll()
     }
 
     private func start(_ key: Key) async throws -> WorkerProcess {
@@ -108,42 +142,49 @@ actor WorkerSupervisor {
         defer { close(remote) }
         let channel = WorkerChannel(adopting: local)
         let ready = ReadySignal()
-        channel.onControl {
-            if $0.header.name == WorkerControl.ready {
+        channel.onControl { frame in
+            if frame.header.name == WorkerControl.ready {
                 ready.fire()
             }
         }
 
-        let env = [
-            "HOME=\(home)", "PATH=\(bootstrapPath("/usr/bin", installRoot: installRoot)):/usr/bin:/bin",
-            "DISABLE_TWEAKS=1", "APELIN_ROLE=\(key.role.rawValue)",
+        let path = installRoot == "/" ? key.role.relativePath : installRoot + key.role.relativePath
+        let environment = [
+            "HOME=\(home)",
+            "PATH=\(installRoot == "/" ? "" : installRoot)/usr/bin:/usr/bin:/bin",
+            "DISABLE_TWEAKS=1",
+            "APELIN_ROLE=\(key.role.rawValue)",
         ]
         let pid: pid_t
         do {
             pid = try spawnProcess(
-                path: bootstrapPath(key.role.relativePath, installRoot: installRoot),
-                arguments: [key.role.executableName], environment: env, channel: remote,
+                path: path,
+                arguments: [key.role.executableName],
+                environment: environment,
+                channel: remote,
                 identity: key.role.runsAsRoot ? nil : .mobile,
             )
-        } catch { channel.close(); throw ApelinError(.unavailable, "\(error)") }
+        } catch {
+            channel.close()
+            throw ApelinError(.unavailable, "\(error)")
+        }
 
-        let reaped = Reaped(), queue = queue
-        let worker = WorkerProcess(role: key.role, key: key.instance, channel: channel) {
-            queue.async {
-                if !reaped.value {
-                    kill(pid, SIGKILL)
-                }
+        let worker = WorkerProcess(role: key.role, key: key.instance, channel: channel)
+        let onRequest = requestHandler
+        let onEvent = eventHandler
+        let onExit = exitHandler
+        channel.onRequest { request in
+            guard let onRequest else {
+                return (.failure(request.request.requestID, .unimplemented(request.request.operation)), [])
             }
+            return await onRequest(worker, request)
         }
-        let (onRequest, onEvent, onExit) = (requestHandler, eventHandler, exitHandler)
-        channel.onRequest { req in
-            guard let onRequest else { return (.failure(req.request.requestID, .unimplemented(req.request.operation)), []) }
-            return await onRequest(worker, req)
+        channel.onEvent { frame in onEvent?(worker, frame) }
+        channel.onClose { [weak self] in
+            onExit?(worker)
+            Task { await self?.forget(worker) }
         }
-        channel.onEvent { onEvent?(worker, $0) }
-        channel.onClose { [weak self] in onExit?(worker); Task { await self?.forget(worker) } }
         reapWhenExited(pid, queue: queue) { status in
-            reaped.value = true
             if status != 0 {
                 NSLog("apelind-session: %@ exited (status %d)", key.role.executableName, status)
             }
@@ -151,12 +192,21 @@ actor WorkerSupervisor {
         channel.start()
 
         do {
-            try channel.sendControl(WorkerControl.assign, body: WorkerAssignment(role: key.role, installRoot: installRoot, home: home, sessionID: key.instance))
-            guard await ready.wait(seconds: Self.readyTimeout) else {
-                throw ApelinError(.unavailable, "A background process did not start in time. Try again.")
-            }
-            return worker
-        } catch { channel.close(); kill(pid, SIGKILL); throw error }
+            try channel.sendControl(
+                WorkerControl.assign,
+                body: WorkerAssignment(role: key.role, installRoot: installRoot, home: home, sessionID: key.instance),
+            )
+        } catch {
+            channel.close()
+            kill(pid, SIGKILL)
+            throw error
+        }
+        guard await ready.wait(seconds: Self.readyTimeout) else {
+            channel.close()
+            kill(pid, SIGKILL)
+            throw ApelinError(.unavailable, "A background process did not start in time. Try again.")
+        }
+        return worker
     }
 
     private func forget(_ worker: WorkerProcess) {
@@ -167,17 +217,21 @@ actor WorkerSupervisor {
     }
 }
 
-private final class Reaped: @unchecked Sendable { @objc dynamic var value = false }
-
+/// Fires once; `wait` answers whether it fired in time.
 private final class ReadySignal: @unchecked Sendable {
     private let semaphore = DispatchSemaphore(value: 0)
+
     @objc dynamic func fire() {
         semaphore.signal()
     }
 
     func wait(seconds: UInt64) async -> Bool {
-        await withCheckedContinuation { c in
-            DispatchQueue.global().async { c.resume(returning: self.semaphore.wait(timeout: .now() + .seconds(Int(seconds))) == .success) }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                continuation.resume(
+                    returning: self.semaphore.wait(timeout: .now() + .seconds(Int(seconds))) == .success,
+                )
+            }
         }
     }
 }

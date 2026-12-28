@@ -1,12 +1,23 @@
 import ApelinProtocol
 import Foundation
 
-/// A single row in the trace sheet summarizing a thought, tool call, or approval.
+/// A step of a summary's trace as the trace sheet lists it: its kind over
+/// one line of its detail, and whether it has a page to open. A thought is
+/// "Thoughts" over the start of its text; a call is its title, as the
+/// transcript names it, over the reason the agent gave it (else the command
+/// it runs or what it names, else its result); an approval is the call it
+/// asked about over the decision.
 struct TraceStep: Hashable {
     let id: UUID
     let title: String
+    /// Empty while the step has nothing to say under its title.
     let subtitle: String
+    /// Whether its page (`TraceStepController`) has anything to show.
     let hasDetail: Bool
+
+    /// Past this many characters an excerpt ends in an ellipsis: more than
+    /// a line holds at any width a sheet has, where a thought or a written
+    /// file runs to thousands.
     static let excerptLength = 160
 
     init(_ message: ChatMessage) {
@@ -18,7 +29,7 @@ struct TraceStep: Hashable {
             hasDetail = !subtitle.isEmpty
         case let .approval(decision):
             title = message.approvalTitle
-            subtitle = Self.decisionText(decision, runsAsRoot: message.runsAsRoot)
+            subtitle = Self.decisionText(decision, runsAsRoot: message.runsAsRoot, isQuestion: message.question != nil)
             hasDetail = !message.approvalDetail.isEmpty
         default:
             let detail = ToolCallDetail(detail: message.detail, title: message.text)
@@ -28,12 +39,18 @@ struct TraceStep: Hashable {
         }
     }
 
+    /// The steps a summary's trace holds, in order and each id once, as a
+    /// list takes them: the summary itself while its trace is empty, a
+    /// summary standing in for what the turn will show.
     static func messages(of summary: ChatMessage) -> [ChatMessage] {
         guard !summary.trace.isEmpty else { return [summary] }
         var seen: Set<UUID> = []
         return summary.trace.filter { seen.insert($0.id).inserted }
     }
 
+    /// The start of `text` on one line: each run of white space, line
+    /// breaks included, as one space; past `excerptLength` characters, an
+    /// ellipsis.
     static func excerpt(_ text: String) -> String {
         var line = ""
         var length = 0
@@ -55,23 +72,39 @@ struct TraceStep: Hashable {
         return line
     }
 
-    static func decisionText(_ decision: ApprovalDecision?, runsAsRoot: Bool) -> String {
-        switch decision {
+    /// An approval's decision, or that it waits for one; for a question,
+    /// whether it was answered.
+    static func decisionText(_ decision: ApprovalDecision?, runsAsRoot: Bool, isQuestion: Bool = false) -> String {
+        if isQuestion {
+            return switch decision {
+            case nil: String(localized: "Answer Needed")
+            case .approve: String(localized: "Answered")
+            case .deny: String(localized: "Skipped")
+            }
+        }
+        return switch decision {
         case nil: runsAsRoot ? String(localized: "Root Approval Required") : String(localized: "Approval Required")
         case .approve: String(localized: "Allowed Once")
         case .deny: String(localized: "Denied")
         }
     }
 
+    /// What a call's row says under its title: the reason the agent gave
+    /// it, else its command line, else the file or pattern it names, else
+    /// its result, else whatever it was given first.
     private static func callLine(_ detail: ToolCallDetail) -> String {
-        var values = Dictionary(
-            detail.sections.compactMap { section in section.name.map { ($0, section.value) } },
-            uniquingKeysWith: { first, _ in first },
-        )
+        var values: [String: String] = [:]
+        for section in detail.sections {
+            if let name = section.name, values[name] == nil {
+                values[name] = section.value
+            }
+        }
         if let argv = values["argv"], let words = try? JSONDecoder().decode([String].self, from: Data(argv.utf8)) {
             values["argv"] = CommandLineText.quoted(words)
         }
-        return ["reason", "argv", "command", "script", "path", "pattern", String(localized: "Result")]
-            .lazy.compactMap { values[$0] }.first { !$0.allSatisfy(\.isWhitespace) } ?? detail.sections.first?.value ?? ""
+        let named = ["reason", "argv", "command", "script", "path", "pattern", String(localized: "Result")]
+            .lazy.compactMap { values[$0] }
+            .first { !$0.allSatisfy(\.isWhitespace) }
+        return named ?? detail.sections.first?.value ?? ""
     }
 }

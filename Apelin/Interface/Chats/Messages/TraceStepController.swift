@@ -1,30 +1,27 @@
-import Litext
 import UIKit
 
-/// Detail page for a single trace step (thought, tool call, or approval), updating as it streams.
+/// One step of the trace, opened from its row: a thought's whole text, or a
+/// call's arguments and its result, each on a card of its own (`TraceBody`).
+/// A step still streaming grows here as it comes, below wherever the reader is.
 final class TraceStepController: UIViewController {
-    private struct ContentKey: Equatable {
-        let source: String
-        let callTitle: String?
-        let size: UIContentSizeCategory
-    }
-
     let stepID: UUID
-    private var step: ChatMessage
     private let scrollView = UIScrollView()
-    private let body = TextLabelView()
-    private var key: ContentKey?
-    private var measured: (width: CGFloat, height: CGFloat)?
+    private let stack: UIStackView = {
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = TraceBody.Style.sectionSpacing
+        return stack
+    }()
+
+    /// What the page shows, nil when it shows nothing.
+    private var key: TraceBody.Key?
+    /// Between the content and the page's top and foot.
+    private static let padding: CGFloat = 16
 
     init(step: ChatMessage, title: String) {
         stepID = step.id
-        self.step = step
         super.init(nibName: nil, bundle: nil)
         self.title = title
-        body.isSelectable = true
-        body.isAccessibilityElement = true
-        body.accessibilityTraits = .staticText
-        body.delegate = ChatSelectionMenu.delegate
         show(step)
     }
 
@@ -37,31 +34,80 @@ final class TraceStepController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .systemGroupedBackground
         scrollView.alwaysBounceVertical = true
-        scrollView.addSubview(body)
+        scrollView.addSubview(stack)
         view.addSubview(scrollView)
         setContentScrollView(scrollView)
+
+        // The page is made of labels and cards, which cannot be selected the
+        // way one text could; the whole step goes to the pasteboard instead.
+        let copyItem = UIBarButtonItem(
+            image: UIImage(systemName: "doc.on.doc"),
+            primaryAction: UIAction { [weak self] _ in self?.copyAll() },
+        )
+        copyItem.accessibilityLabel = String(localized: "Copy")
+        navigationItem.rightBarButtonItem = copyItem
+        copyItem.isEnabled = key != nil
+
+        // Laid out by hand: the stack sizes itself to the cards inside it,
+        // and only the layout pass knows how wide the page lets it be.
+        stack.translatesAutoresizingMaskIntoConstraints = true
     }
 
+    /// A step that did not change keeps what is on screen.
     func show(_ step: ChatMessage) {
-        self.step = step
-        let size = UIApplication.shared.preferredContentSizeCategory
-        let next: ContentKey? = switch step.role {
-        case .thinking: step.text.isEmpty ? nil : ContentKey(source: step.text, callTitle: nil, size: size)
-        case .approval: step.approvalDetail.isEmpty ? nil : ContentKey(source: step.approvalDetail, callTitle: nil, size: size)
-        default: step.detail.isEmpty ? nil : ContentKey(source: step.detail, callTitle: step.text, size: size)
+        showBody(TraceBody.key(for: step))
+    }
+
+    private func showBody(_ key: TraceBody.Key?) {
+        guard key != self.key else { return }
+        self.key = key
+        rebuild()
+    }
+
+    private func rebuild() {
+        for view in stack.arrangedSubviews {
+            stack.removeArrangedSubview(view)
+            view.removeFromSuperview()
         }
-        guard next != key else { return }
-        key = next
-        measured = nil
-        body.clearSelection()
-        body.attributedText = next.map(Self.attributedText) ?? NSAttributedString()
-        body.accessibilityLabel = body.attributedText.string
+        navigationItem.rightBarButtonItem?.isEnabled = key != nil
+        guard let key else { return }
+        for block in TraceBody.blocks(for: key) {
+            switch block {
+            case let .text(text):
+                stack.addArrangedSubview(Self.prose(text))
+            case let .section(section):
+                stack.addArrangedSubview(ToolCallSectionView(section: section))
+            }
+        }
         viewIfLoaded?.setNeedsLayout()
+    }
+
+    private func copyAll() {
+        guard let key else { return }
+        UIPasteboard.general.string = TraceBody.plainText(for: key)
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
+    /// A thought, or what an approval asked: prose on the page itself, with
+    /// no card around it.
+    private static func prose(_ text: String) -> UILabel {
+        let label = UILabel()
+        label.numberOfLines = 0
+        label.font = UIFont.preferredFont(forTextStyle: .body)
+        label.adjustsFontForContentSizeCategory = true
+        label.textColor = .label
+        label.text = text
+        label.isAccessibilityElement = true
+        label.accessibilityTraits = .staticText
+        return label
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
-        show(step)
+        // the cards are built in the size they are drawn at
+        let size = UIApplication.shared.preferredContentSizeCategory
+        guard let key, key.size != size else { return }
+        showBody(TraceBody.Key(source: key.source, callTitle: key.callTitle, size: size))
     }
 
     override func viewDidLayoutSubviews() {
@@ -69,30 +115,20 @@ final class TraceStepController: UIViewController {
         scrollView.frame = view.bounds
         let readable = view.readableContentGuide.layoutFrame
         guard readable.width > 0 else { return }
-        let height = measured.flatMap { $0.width == readable.width ? $0.height : nil }
-            ?? (key == nil ? 0 : ceil(body.sizeThatFits(CGSize(width: readable.width, height: 0)).height))
-        measured = (readable.width, height)
-        body.frame = CGRect(x: readable.minX, y: 16, width: readable.width, height: height)
-        scrollView.contentSize = CGSize(width: view.bounds.width, height: height + 32)
-    }
-
-    private static func attributedText(for key: ContentKey) -> NSAttributedString {
-        let bodyAttrs: [NSAttributedString.Key: Any] = [.font: UIFont.preferredFont(forTextStyle: .body), .foregroundColor: UIColor.label]
-        guard let title = key.callTitle else { return NSAttributedString(string: key.source, attributes: bodyAttrs) }
-        let nameAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: UIFont.preferredFont(forTextStyle: .footnote).pointSize, weight: .semibold),
-            .foregroundColor: UIColor.secondaryLabel,
-        ]
-        let result = NSMutableAttributedString()
-        for (index, section) in ToolCallDetail(detail: key.source, title: title).sections.enumerated() {
-            if index > 0 {
-                result.append(NSAttributedString(string: "\n\n", attributes: bodyAttrs))
-            }
-            if let label = section.name {
-                result.append(NSAttributedString(string: label + "\n", attributes: nameAttrs))
-            }
-            result.append(NSAttributedString(string: section.value, attributes: bodyAttrs))
-        }
-        return result
+        let fitted = stack.systemLayoutSizeFitting(
+            CGSize(width: readable.width, height: 0),
+            withHorizontalFittingPriority: .required,
+            verticalFittingPriority: .fittingSizeLevel,
+        )
+        stack.frame = CGRect(
+            x: readable.minX,
+            y: Self.padding,
+            width: readable.width,
+            height: ceil(fitted.height),
+        )
+        scrollView.contentSize = CGSize(
+            width: view.bounds.width,
+            height: stack.frame.height + Self.padding * 2,
+        )
     }
 }
